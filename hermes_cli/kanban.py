@@ -2138,6 +2138,36 @@ def _worker_run_id_for(task_id: str) -> Optional[int]:
         return None
 
 
+def _verified_worker_run_id_for(task_id: str, task: Any) -> tuple[Optional[int], Optional[str]]:
+    """Return the scoped worker run id, or a fail-closed error message.
+
+    A matching ``HERMES_KANBAN_TASK`` means the CLI is being invoked from the
+    dispatcher-owned worker context.  That path must never silently degrade to
+    unscoped/operator completion when ``HERMES_KANBAN_RUN_ID`` is absent,
+    malformed, or stale; otherwise a worker terminal command can bypass the
+    goal judge and the current-run fence.  Only calls with no matching task env
+    are true operator/external reconciliation and may return ``(None, None)``.
+    """
+    if os.environ.get("HERMES_KANBAN_TASK") != task_id:
+        return None, None
+    raw = os.environ.get("HERMES_KANBAN_RUN_ID")
+    if raw is None or not raw.strip():
+        return None, "scoped worker completion requires HERMES_KANBAN_RUN_ID"
+    try:
+        run_id = int(raw.strip())
+    except ValueError:
+        return None, f"invalid HERMES_KANBAN_RUN_ID for scoped worker completion: {raw!r}"
+    current_run_id = getattr(task, "current_run_id", None)
+    if current_run_id is None:
+        return None, "scoped worker completion found no current run on the task"
+    if int(current_run_id) != run_id:
+        return None, (
+            "scoped worker completion run id is stale: "
+            f"env={run_id} current={int(current_run_id)}"
+        )
+    return run_id, None
+
+
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
     ids = list(args.task_ids or [])
@@ -2169,13 +2199,23 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            task = kb.get_task(conn, tid)
+            worker_run_id, worker_scope_error = _verified_worker_run_id_for(tid, task)
+            if worker_scope_error:
+                print(f"kanban: {worker_scope_error}", file=sys.stderr)
+                failed.append(tid)
+                continue
             # Goal-mode pre-completion judge gate (mirrors the gate in
             # tools/kanban_tools.py:_handle_complete — Issue #38367).
             # Without this, a goal_mode worker can call
             # `hermes kanban complete <id>` from the terminal tool and
             # bypass the auxiliary judge that the tool-call path enforces.
-            task = kb.get_task(conn, tid)
-            if task and task.goal_mode:
+            # Apply it only to the dispatcher-spawned worker that owns the
+            # current run.  Human/operator reconciliation (for example an
+            # externally authorized PR merge after the original card said
+            # "do not merge") must be able to terminalize the task without the
+            # judge re-litigating stale worker-era constraints.
+            if task and task.goal_mode and worker_run_id is not None:
                 judge_available = False
                 try:
                     from agent.auxiliary_client import get_text_auxiliary_client
@@ -2218,7 +2258,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 result=args.result,
                 summary=summary,
                 metadata=metadata,
-                expected_run_id=_worker_run_id_for(tid),
+                expected_run_id=worker_run_id,
             ):
                 failed.append(tid)
                 print(f"cannot complete {tid} (unknown id or terminal state)", file=sys.stderr)

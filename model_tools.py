@@ -30,7 +30,7 @@ import time
 from typing import Dict, Any, List, Optional, Tuple
 
 from tools.registry import discover_builtin_tools, registry, tool_error
-from toolsets import resolve_toolset, validate_toolset
+from toolsets import normalize_toolset_names, resolve_toolset, validate_toolset
 
 logger = logging.getLogger(__name__)
 
@@ -325,9 +325,10 @@ def get_tool_definitions(
             cfg_fp = (cfg_stat.st_mtime_ns, cfg_stat.st_size)
         except (FileNotFoundError, OSError, ImportError):
             cfg_fp = None
+        normalized_disabled = normalize_toolset_names(disabled_toolsets)
         cache_key = (
             frozenset(enabled_toolsets) if enabled_toolsets is not None else None,
-            frozenset(disabled_toolsets) if disabled_toolsets else None,
+            frozenset(normalized_disabled) if normalized_disabled else None,
             registry._generation,
             cfg_fp,
             bool(os.environ.get("HERMES_KANBAN_TASK")),
@@ -371,6 +372,8 @@ def _compute_tool_definitions(
     skip_tool_search_assembly: bool = False,
 ) -> List[Dict[str, Any]]:
     """Uncached implementation of :func:`get_tool_definitions`."""
+    disabled_toolsets = normalize_toolset_names(disabled_toolsets)
+
     # Determine which tool names the caller wants
     tools_to_include: set = set()
 
