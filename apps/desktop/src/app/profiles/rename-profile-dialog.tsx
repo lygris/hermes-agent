@@ -37,7 +37,7 @@ export function RenameProfileDialog({
   const [name, setName] = useState(currentName)
   const [status, setStatus] = useState<'done' | 'idle' | 'saving'>('idle')
   const [error, setError] = useState<null | string>(null)
-  const closeTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null)
+  const closeTimerRef = useRef<number | null>(null)
 
   useEffect(() => {
     return () => {

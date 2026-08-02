@@ -49,7 +49,7 @@ export function ConfirmDialog({
   const { t } = useI18n()
   const [status, setStatus] = useState<'done' | 'idle' | 'saving'>('idle')
   const [error, setError] = useState<null | string>(null)
-  const closeTimerRef = useRef<ReturnType<typeof window.setTimeout> | null>(null)
+  const closeTimerRef = useRef<number | null>(null)
   const busy = status === 'saving' || status === 'done'
   const resolvedConfirmLabel = confirmLabel ?? t.common.confirm
   const resolvedBusyLabel = busyLabel ?? t.common.loading
