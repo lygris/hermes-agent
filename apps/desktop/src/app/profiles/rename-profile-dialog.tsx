@@ -39,6 +39,7 @@ export function RenameProfileDialog({
   const [error, setError] = useState<null | string>(null)
   const closeTimerRef = useRef<number | null>(null)
 
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref cleanup (see eslint rule comment)
   useEffect(() => {
     return () => {
       if (closeTimerRef.current !== null) {

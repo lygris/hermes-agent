@@ -56,6 +56,7 @@ export function ConfirmDialog({
   const resolvedDoneLabel = doneLabel ?? t.common.done
   const resolvedCancelLabel = cancelLabel ?? t.common.cancel
 
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref cleanup (see eslint rule comment)
   useEffect(() => {
     return () => {
       if (closeTimerRef.current !== null) {

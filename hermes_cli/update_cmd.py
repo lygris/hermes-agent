@@ -3474,11 +3474,32 @@ def _normalize_managed_eol(git_cmd, repo_root):
             return None
         return {p for p in out.stdout.split("\0") if p}
 
-    def _eol_only():
-        all_dirty, real_dirty = _dirty(), _dirty("--ignore-cr-at-eol")
-        if all_dirty is None or real_dirty is None:
+    def _index_blob(path: str) -> bytes | None:
+        out = subprocess.run(
+            git_cmd + ["show", f":{path}"],
+            cwd=repo_root,
+            capture_output=True,
+        )
+        if out.returncode != 0:
             return None
-        return all_dirty - real_dirty
+        return out.stdout
+
+    def _eol_only():
+        all_dirty = _dirty()
+        if all_dirty is None:
+            return None
+        eol_dirty = set()
+        for path in all_dirty:
+            blob = _index_blob(path)
+            if blob is None:
+                continue
+            try:
+                worktree = (Path(repo_root) / path).read_bytes()
+            except OSError:
+                continue
+            if worktree.replace(b"\r\n", b"\n") == blob:
+                eol_dirty.add(path)
+        return eol_dirty
 
     try:
         effective = subprocess.run(
@@ -3498,16 +3519,16 @@ def _normalize_managed_eol(git_cmd, repo_root):
         if eol_only:
             # Pathspec over stdin, not argv: a fully renormalized checkout is
             # thousands of paths, well past the Windows command-line limit.
-            subprocess.run(
+            restore = subprocess.run(
                 probe
                 + ["checkout", "--pathspec-from-file=-", "--pathspec-file-nul", "--"],
                 cwd=repo_root,
-                input="\0".join(sorted(eol_only)),
+                input="\0".join(sorted(eol_only)) + "\0",
                 capture_output=True,
                 text=True, encoding="utf-8", errors="replace",
                 check=False,
             )
-            if _eol_only():
+            if restore.returncode != 0 or _eol_only():
                 # Still dirty — persisting the pin here would only surface churn
                 # we failed to clear. Leave the checkout as we found it.
                 return
