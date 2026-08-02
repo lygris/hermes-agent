@@ -7,14 +7,22 @@ import sys
 import tempfile
 import threading
 import unittest
+from email.message import Message
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import importlib.util
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "label_rerun.py"
+_SPEC = importlib.util.spec_from_file_location("label_rerun_under_test", SCRIPT)
+assert _SPEC is not None and _SPEC.loader is not None
+label_rerun = importlib.util.module_from_spec(_SPEC)
+sys.modules[_SPEC.name] = label_rerun
+_SPEC.loader.exec_module(label_rerun)
 
 
 def _live_pr_head(*, sha: str = "abc123", repo: str = "Nesseth-Inc/hermes-agent") -> dict:
@@ -69,6 +77,7 @@ class _GitHubHandler(BaseHTTPRequestHandler):
     pr_payload: object = _live_pr_head()
     runs_payload: object = {"workflow_runs": [_workflow_run()]}
     paginated_runs: list[tuple[object, int]] | None = None
+    next_url_override: str | None = None
     run_status_payload: object = {"id": 987, "status": "completed", "head_sha": "abc123"}
     status = 200
     rerun_status = 201
@@ -95,7 +104,9 @@ class _GitHubHandler(BaseHTTPRequestHandler):
             if type(self).paginated_runs is not None:
                 payload, status = type(self).paginated_runs[page - 1]
                 next_url = None
-                if page < len(type(self).paginated_runs):
+                if type(self).next_url_override is not None:
+                    next_url = type(self).next_url_override
+                elif page < len(type(self).paginated_runs):
                     next_url = (
                         f"http://127.0.0.1:{self.server.server_port}{parsed.path}"
                         f"?head_sha=abc123&event=pull_request&per_page=10&page={page + 1}"
@@ -145,6 +156,7 @@ class LabelRerunTests(unittest.TestCase):
         _GitHubHandler.pr_payload = _live_pr_head()
         _GitHubHandler.runs_payload = {"workflow_runs": [_workflow_run()]}
         _GitHubHandler.paginated_runs = None
+        _GitHubHandler.next_url_override = None
         _GitHubHandler.run_status_payload = {"id": 987, "status": "completed", "head_sha": "abc123"}
         _GitHubHandler.status = 200
         _GitHubHandler.rerun_status = 201
@@ -327,6 +339,113 @@ class LabelRerunTests(unittest.TestCase):
         self.assertIn("GitHub API returned HTTP 503", result.stderr)
         self.assertNotIn("secret-token", result.stderr)
         self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_off_origin_absolute_pagination_link_is_rejected_without_forwarding_auth(self) -> None:
+        attacker_requests: list[dict[str, str]] = []
+
+        class AttackerHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                attacker_requests.append({"path": self.path, "authorization": self.headers.get("Authorization", "")})
+                self.send_response(200)
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        attacker = ThreadingHTTPServer(("127.0.0.1", 0), AttackerHandler)
+        thread = threading.Thread(target=attacker.serve_forever, daemon=True)
+        thread.start()
+        try:
+            _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
+            _GitHubHandler.next_url_override = f"http://127.0.0.1:{attacker.server_port}/steal?page=2"
+
+            result = self._run()
+
+            self.assertEqual(result.returncode, 2)
+            self.assertIn("outside the configured API origin", result.stderr)
+            self.assertEqual(attacker_requests, [])
+            self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+        finally:
+            attacker.shutdown()
+            attacker.server_close()
+            thread.join()
+
+    def test_scheme_relative_pagination_link_is_rejected(self) -> None:
+        _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
+        _GitHubHandler.next_url_override = f"//127.0.0.1:{self.server.server_port}/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2"
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("scheme-relative", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_userinfo_pagination_link_is_rejected(self) -> None:
+        _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
+        _GitHubHandler.next_url_override = (
+            f"http://token@127.0.0.1:{self.server.server_port}"
+            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2"
+        )
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must not contain credentials", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_malformed_pagination_link_is_rejected(self) -> None:
+        _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
+        _GitHubHandler.next_url_override = "not-a-url"
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("request path is malformed", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_malformed_next_link_header_is_rejected(self) -> None:
+        headers = Message()
+        headers["Link"] = 'not-bracketed; rel="next"'
+
+        with self.assertRaisesRegex(label_rerun.RerunError, "malformed pagination Link"):
+            label_rerun._next_link(headers, api_url="https://api.github.com")
+
+    def test_http_downgrade_pagination_link_is_rejected(self) -> None:
+        headers = Message()
+        headers["Link"] = '<http://api.github.com/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2>; rel="next"'
+
+        with self.assertRaisesRegex(label_rerun.RerunError, "outside the configured API origin"):
+            label_rerun._next_link(headers, api_url="https://api.github.com")
+
+    def test_lookalike_host_pagination_link_is_rejected(self) -> None:
+        headers = Message()
+        headers["Link"] = '<https://api.github.com.evil.test/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2>; rel="next"'
+
+        with self.assertRaisesRegex(label_rerun.RerunError, "outside the configured API origin"):
+            label_rerun._next_link(headers, api_url="https://api.github.com")
+
+    def test_valid_same_origin_absolute_pagination_link_is_accepted(self) -> None:
+        _GitHubHandler.paginated_runs = [
+            ({"workflow_runs": [_workflow_run(run_id=986, pull_requests=[_workflow_pr_entry(number=124)])]}, 200),
+            ({"workflow_runs": [_workflow_run(run_id=987)]}, 200),
+        ]
+        _GitHubHandler.next_url_override = (
+            f"http://127.0.0.1:{self.server.server_port}"
+            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs"
+            "?head_sha=abc123&event=pull_request&per_page=10&page=2"
+        )
+
+        result = self._run(path="")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup_pages = [
+            r["query"].get("page", ["1"])[0]
+            for r in _GitHubHandler.requests
+            if r["path"].endswith("/workflows/ci.yml/runs")
+        ]
+        self.assertEqual(lookup_pages, ["1", "2"])
+        for request in _GitHubHandler.requests:
+            self.assertEqual(request["authorization"], "Bearer secret-token")
 
     def test_rerun_api_failure_fails_closed(self) -> None:
         _GitHubHandler.rerun_status = 403

@@ -62,6 +62,40 @@ def _headers(token: str, user_agent: str = "hermes-label-rerun") -> dict[str, st
     }
 
 
+def _effective_port(parsed: urllib.parse.SplitResult) -> int | None:
+    try:
+        return parsed.port
+    except ValueError as exc:
+        raise RerunError("GitHub API pagination Link target is malformed") from exc
+
+
+def _origin_tuple(parsed: urllib.parse.SplitResult) -> tuple[str, str, int | None]:
+    host = parsed.hostname
+    if parsed.scheme not in {"http", "https"} or not host:
+        raise RerunError("GitHub API origin must be an absolute HTTP(S) URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise RerunError("GitHub API origin must not contain credentials")
+    return parsed.scheme, host.lower(), _effective_port(parsed)
+
+
+def _request_url(*, api_url: str, path: str) -> str:
+    api_origin = _origin_tuple(urllib.parse.urlsplit(api_url))
+    parsed = urllib.parse.urlsplit(path)
+
+    if parsed.netloc and not parsed.scheme:
+        raise RerunError("GitHub API pagination Link target is scheme-relative")
+    if parsed.scheme or parsed.netloc:
+        if parsed.username is not None or parsed.password is not None:
+            raise RerunError("GitHub API pagination Link target must not contain credentials")
+        if _origin_tuple(parsed) != api_origin:
+            raise RerunError("GitHub API pagination Link target is outside the configured API origin")
+        return path
+
+    if not path.startswith("/"):
+        raise RerunError("GitHub API request path is malformed")
+    return f"{api_url.rstrip('/')}{path}"
+
+
 def _request_json_with_headers(
     *,
     api_url: str,
@@ -70,7 +104,7 @@ def _request_json_with_headers(
     method: str = "GET",
     expected_statuses: Iterable[int] = (200,),
 ) -> tuple[object, Message]:
-    url = path if path.startswith("http://") or path.startswith("https://") else f"{api_url.rstrip('/')}{path}"
+    url = _request_url(api_url=api_url, path=path)
     log_path = urllib.parse.urlsplit(url).path
     request = urllib.request.Request(url, method=method, headers=_headers(token))
     try:
@@ -112,15 +146,19 @@ def _request_json(
     return payload
 
 
-def _next_link(headers: Message) -> str | None:
+def _next_link(headers: Message, *, api_url: str) -> str | None:
     for part in (headers.get("Link") or "").split(","):
         part = part.strip()
-        if 'rel="next"' not in part:
+        if 'rel="next"' not in part.lower():
             continue
         start = part.find("<")
         end = part.find(">", start + 1)
-        if start != -1 and end != -1:
-            return part[start + 1:end]
+        if start == -1 or end == -1 or end <= start + 1:
+            raise RerunError("GitHub API returned a malformed pagination Link header")
+        target = part[start + 1:end].strip()
+        # Validate before any request is constructed with Authorization. Return a
+        # path/URL that is proven to be bound to the original API origin.
+        return _request_url(api_url=api_url, path=target)
     return None
 
 
@@ -243,12 +281,12 @@ def _find_latest_ci_run(
             # the matching page defensively before choosing the newest bound run.
             matches.sort(key=lambda item: item.created_at, reverse=True)
             return matches[0]
-        next_url = _next_link(headers)
+        next_url = _next_link(headers, api_url=api_url)
         if not next_url:
             break
         path_or_url = next_url
 
-    if page == _MAX_RUN_LOOKUP_PAGES and headers is not None and _next_link(headers):
+    if page == _MAX_RUN_LOOKUP_PAGES and headers is not None and _next_link(headers, api_url=api_url):
         raise RerunError("No matching CI run found before bounded pagination limit")
     raise RerunError("No matching CI run found for this PR head")
 
