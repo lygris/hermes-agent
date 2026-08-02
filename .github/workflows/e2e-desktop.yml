@@ -112,7 +112,10 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
-          PLAYWRIGHT_WORKERS: "2"
+          # Electron renderer workers are memory-heavy on the shared self-hosted
+          # runner. Keep this serialized so host pressure cannot leave both
+          # renderer windows blank or trigger the kernel OOM killer.
+          PLAYWRIGHT_WORKERS: "1"
 
       # ── Save updated baselines to cache (main only) ───────────────────
       - name: Save updated baselines to cache
