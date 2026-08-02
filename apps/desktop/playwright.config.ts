@@ -34,6 +34,7 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   /* Each test gets its own worker so the Electron process is fully isolated. */
   fullyParallel: false,
+  workers: process.env.CI ? Number(process.env.PLAYWRIGHT_WORKERS ?? 2) : undefined,
   reporter: reporters,
   use: {
     screenshot: 'on',

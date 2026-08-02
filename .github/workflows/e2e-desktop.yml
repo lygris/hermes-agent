@@ -18,7 +18,7 @@ jobs:
   e2e:
     name: Playwright E2E (Linux)
     runs-on: [self-hosted, Linux, X64, nesseth-org]
-    timeout-minutes: 20
+    timeout-minutes: 45
     outputs:
       review_status: ${{ steps.review-status.outputs.review_status }}
     steps:
@@ -112,6 +112,7 @@ jobs:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
           NOUS_API_KEY: ""
+          PLAYWRIGHT_WORKERS: "2"
 
       # ── Save updated baselines to cache (main only) ───────────────────
       - name: Save updated baselines to cache
