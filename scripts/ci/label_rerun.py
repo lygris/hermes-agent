@@ -18,10 +18,14 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass
+from email.message import Message
 
 
 class RerunError(RuntimeError):
     """A fail-closed rerun error safe to print to CI logs."""
+
+
+_MAX_RUN_LOOKUP_PAGES = 10
 
 
 @dataclass(frozen=True)
@@ -58,6 +62,38 @@ def _headers(token: str, user_agent: str = "hermes-label-rerun") -> dict[str, st
     }
 
 
+def _request_json_with_headers(
+    *,
+    api_url: str,
+    path: str,
+    token: str,
+    method: str = "GET",
+    expected_statuses: Iterable[int] = (200,),
+) -> tuple[object, Message]:
+    url = path if path.startswith("http://") or path.startswith("https://") else f"{api_url.rstrip('/')}{path}"
+    log_path = urllib.parse.urlsplit(url).path
+    request = urllib.request.Request(url, method=method, headers=_headers(token))
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status not in set(expected_statuses):
+                raise RerunError(f"GitHub API returned HTTP {response.status} for {method} {log_path}")
+            raw = response.read()
+            headers = response.headers
+    except urllib.error.HTTPError as exc:
+        # Do not include response bodies: they can contain diagnostics we do not
+        # control. The path never contains credentials.
+        raise RerunError(f"GitHub API returned HTTP {exc.code} for {method} {log_path}") from exc
+    except OSError as exc:
+        raise RerunError(f"GitHub API request failed for {method} {log_path}: {exc.__class__.__name__}") from exc
+
+    if not raw:
+        return {}, headers
+    try:
+        return json.loads(raw), headers
+    except json.JSONDecodeError as exc:
+        raise RerunError(f"GitHub API returned malformed JSON for {method} {log_path}") from exc
+
+
 def _request_json(
     *,
     api_url: str,
@@ -66,26 +102,26 @@ def _request_json(
     method: str = "GET",
     expected_statuses: Iterable[int] = (200,),
 ) -> object:
-    url = f"{api_url.rstrip('/')}{path}"
-    request = urllib.request.Request(url, method=method, headers=_headers(token))
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            if response.status not in set(expected_statuses):
-                raise RerunError(f"GitHub API returned HTTP {response.status} for {method} {path}")
-            raw = response.read()
-    except urllib.error.HTTPError as exc:
-        # Do not include response bodies: they can contain diagnostics we do not
-        # control. The path never contains credentials.
-        raise RerunError(f"GitHub API returned HTTP {exc.code} for {method} {path}") from exc
-    except OSError as exc:
-        raise RerunError(f"GitHub API request failed for {method} {path}: {exc.__class__.__name__}") from exc
+    payload, _headers = _request_json_with_headers(
+        api_url=api_url,
+        path=path,
+        token=token,
+        method=method,
+        expected_statuses=expected_statuses,
+    )
+    return payload
 
-    if not raw:
-        return {}
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise RerunError(f"GitHub API returned malformed JSON for {method} {path}") from exc
+
+def _next_link(headers: Message) -> str | None:
+    for part in (headers.get("Link") or "").split(","):
+        part = part.strip()
+        if 'rel="next"' not in part:
+            continue
+        start = part.find("<")
+        end = part.find(">", start + 1)
+        if start != -1 and end != -1:
+            return part[start + 1:end]
+    return None
 
 
 def _repo_path(repository: str) -> str:
@@ -133,9 +169,10 @@ def _run_is_bound_to_pr(run: dict, *, pull_request: int, head_sha: str, head_rep
         pr_head = pr.get("head")
         if not isinstance(pr_head, dict) or pr_head.get("sha") != head_sha:
             continue
-        pr_head_repo = pr_head.get("repo")
-        if not isinstance(pr_head_repo, dict) or pr_head_repo.get("full_name") != head_repo:
-            continue
+        # GitHub Actions run payloads do not consistently include
+        # pull_requests[].head.repo.full_name. The authoritative repository
+        # binding comes from two separate live API facts: the PR API's live
+        # head repo and the workflow run's top-level head_repository.full_name.
         return True
     return False
 
@@ -186,20 +223,34 @@ def _find_latest_ci_run(
     repo = _repo_path(repository)
     workflow_id = urllib.parse.quote(workflow, safe="")
     query = urllib.parse.urlencode({"head_sha": head_sha, "event": "pull_request", "per_page": 10})
-    payload = _request_json(
-        api_url=api_url,
-        path=f"/repos/{repo}/actions/workflows/{workflow_id}/runs?{query}",
-        token=token,
-    )
-    matches = _extract_matching_runs(
-        payload,
-        pull_request=pull_request,
-        head_sha=head_sha,
-        head_repo=head_repo,
-    )
-    if not matches:
-        raise RerunError("No matching CI run found for this PR head")
-    return matches[0]
+    path_or_url = f"/repos/{repo}/actions/workflows/{workflow_id}/runs?{query}"
+
+    headers: Message | None = None
+    for page in range(1, _MAX_RUN_LOOKUP_PAGES + 1):
+        payload, headers = _request_json_with_headers(
+            api_url=api_url,
+            path=path_or_url,
+            token=token,
+        )
+        matches = _extract_matching_runs(
+            payload,
+            pull_request=pull_request,
+            head_sha=head_sha,
+            head_repo=head_repo,
+        )
+        if matches:
+            # Each page is already reverse-chronological from GitHub, but sort
+            # the matching page defensively before choosing the newest bound run.
+            matches.sort(key=lambda item: item.created_at, reverse=True)
+            return matches[0]
+        next_url = _next_link(headers)
+        if not next_url:
+            break
+        path_or_url = next_url
+
+    if page == _MAX_RUN_LOOKUP_PAGES and headers is not None and _next_link(headers):
+        raise RerunError("No matching CI run found before bounded pagination limit")
+    raise RerunError("No matching CI run found for this PR head")
 
 
 def _fetch_run_status(*, api_url: str, repository: str, run_id: int, head_sha: str, token: str) -> str:

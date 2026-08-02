@@ -17,34 +17,58 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ci" / "label_rerun.py"
 
 
-class _GitHubHandler(BaseHTTPRequestHandler):
-    pr_payload: object = {
+def _live_pr_head(*, sha: str = "abc123", repo: str = "Nesseth-Inc/hermes-agent") -> dict:
+    return {
         "number": 123,
         "head": {
-            "sha": "abc123",
-            "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
+            "sha": sha,
+            "repo": {"full_name": repo},
         },
     }
-    runs_payload: object = {
-        "workflow_runs": [
-            {
-                "id": 987,
-                "status": "completed",
-                "created_at": "2026-08-02T10:00:00Z",
-                "head_sha": "abc123",
-                "head_repository": {"full_name": "Nesseth-Inc/hermes-agent"},
-                "pull_requests": [
-                    {
-                        "number": 123,
-                        "head": {
-                            "sha": "abc123",
-                            "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
-                        },
-                    }
-                ],
-            }
-        ]
+
+
+def _workflow_pr_entry(
+    *,
+    number: int = 123,
+    sha: str = "abc123",
+    repo_id: int = 1319398240,
+    repo_name: str = "hermes-agent",
+    repo_url: str = "https://api.github.com/repos/Nesseth-Inc/hermes-agent",
+) -> dict:
+    # Mirrors the live Actions workflow-run shape observed in PR #8 review:
+    # pull_requests[].head.repo has id/name/url, but no full_name.
+    return {
+        "number": number,
+        "head": {
+            "sha": sha,
+            "repo": {"id": repo_id, "name": repo_name, "url": repo_url},
+        },
     }
+
+
+def _workflow_run(
+    *,
+    run_id: int = 987,
+    status: str = "completed",
+    created_at: str = "2026-08-02T10:00:00Z",
+    head_sha: str = "abc123",
+    head_repo: str = "Nesseth-Inc/hermes-agent",
+    pull_requests: list[dict] | None = None,
+) -> dict:
+    return {
+        "id": run_id,
+        "status": status,
+        "created_at": created_at,
+        "head_sha": head_sha,
+        "head_repository": {"full_name": head_repo},
+        "pull_requests": pull_requests if pull_requests is not None else [_workflow_pr_entry(sha=head_sha)],
+    }
+
+
+class _GitHubHandler(BaseHTTPRequestHandler):
+    pr_payload: object = _live_pr_head()
+    runs_payload: object = {"workflow_runs": [_workflow_run()]}
+    paginated_runs: list[tuple[object, int]] | None = None
     run_status_payload: object = {"id": 987, "status": "completed", "head_sha": "abc123"}
     status = 200
     rerun_status = 201
@@ -67,6 +91,17 @@ class _GitHubHandler(BaseHTTPRequestHandler):
             self._send(200, type(self).pr_payload)
             return
         if parsed.path == "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs":
+            page = int(parse_qs(parsed.query).get("page", ["1"])[0])
+            if type(self).paginated_runs is not None:
+                payload, status = type(self).paginated_runs[page - 1]
+                next_url = None
+                if page < len(type(self).paginated_runs):
+                    next_url = (
+                        f"http://127.0.0.1:{self.server.server_port}{parsed.path}"
+                        f"?head_sha=abc123&event=pull_request&per_page=10&page={page + 1}"
+                    )
+                self._send(status, payload, next_url=next_url)
+                return
             self._send(200, type(self).runs_payload)
             return
         if parsed.path == "/repos/Nesseth-Inc/hermes-agent/actions/runs/987":
@@ -91,11 +126,13 @@ class _GitHubHandler(BaseHTTPRequestHandler):
             return
         self._send(404, {"message": "not found"})
 
-    def _send(self, status: int, payload: object) -> None:
+    def _send(self, status: int, payload: object, *, next_url: str | None = None) -> None:
         body = json.dumps(payload).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if next_url:
+            self.send_header("Link", f'<{next_url}>; rel="next"')
         self.end_headers()
         self.wfile.write(body)
 
@@ -105,33 +142,9 @@ class _GitHubHandler(BaseHTTPRequestHandler):
 
 class LabelRerunTests(unittest.TestCase):
     def setUp(self) -> None:
-        _GitHubHandler.pr_payload = {
-            "number": 123,
-            "head": {
-                "sha": "abc123",
-                "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
-            },
-        }
-        _GitHubHandler.runs_payload = {
-            "workflow_runs": [
-                {
-                    "id": 987,
-                    "status": "completed",
-                    "created_at": "2026-08-02T10:00:00Z",
-                    "head_sha": "abc123",
-                    "head_repository": {"full_name": "Nesseth-Inc/hermes-agent"},
-                    "pull_requests": [
-                        {
-                            "number": 123,
-                            "head": {
-                                "sha": "abc123",
-                                "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
-                            },
-                        }
-                    ],
-                }
-            ]
-        }
+        _GitHubHandler.pr_payload = _live_pr_head()
+        _GitHubHandler.runs_payload = {"workflow_runs": [_workflow_run()]}
+        _GitHubHandler.paginated_runs = None
         _GitHubHandler.run_status_payload = {"id": 987, "status": "completed", "head_sha": "abc123"}
         _GitHubHandler.status = 200
         _GitHubHandler.rerun_status = 201
@@ -182,9 +195,10 @@ class LabelRerunTests(unittest.TestCase):
                 env=env,
             )
 
-    def test_succeeds_without_github_cli_and_posts_rerun_failed_jobs(self) -> None:
+    def test_succeeds_with_live_actions_payload_shape_and_no_github_cli(self) -> None:
         result = self._run(path="")
 
+        self.assertNotIn("full_name", _workflow_pr_entry()["head"]["repo"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Rerun requested for failed jobs in CI run 987.", result.stdout)
         paths = [(r["method"], r["path"]) for r in _GitHubHandler.requests]
@@ -228,13 +242,7 @@ class LabelRerunTests(unittest.TestCase):
         self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
 
     def test_live_pr_head_mismatch_fails_closed(self) -> None:
-        _GitHubHandler.pr_payload = {
-            "number": 123,
-            "head": {
-                "sha": "different",
-                "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
-            },
-        }
+        _GitHubHandler.pr_payload = _live_pr_head(sha="different")
 
         result = self._run()
 
@@ -243,18 +251,7 @@ class LabelRerunTests(unittest.TestCase):
         self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
 
     def test_run_must_be_bound_to_the_same_pr_head_and_repo(self) -> None:
-        _GitHubHandler.runs_payload = {
-            "workflow_runs": [
-                {
-                    "id": 987,
-                    "status": "completed",
-                    "created_at": "2026-08-02T10:00:00Z",
-                    "head_sha": "abc123",
-                    "head_repository": {"full_name": "other/repo"},
-                    "pull_requests": [{"number": 123}],
-                }
-            ]
-        }
+        _GitHubHandler.runs_payload = {"workflow_runs": [_workflow_run(head_repo="other/repo")]}
 
         result = self._run()
 
@@ -264,26 +261,7 @@ class LabelRerunTests(unittest.TestCase):
 
 
     def test_in_progress_run_is_rechecked_before_rerun(self) -> None:
-        _GitHubHandler.runs_payload = {
-            "workflow_runs": [
-                {
-                    "id": 987,
-                    "status": "in_progress",
-                    "created_at": "2026-08-02T10:00:00Z",
-                    "head_sha": "abc123",
-                    "head_repository": {"full_name": "Nesseth-Inc/hermes-agent"},
-                    "pull_requests": [
-                        {
-                            "number": 123,
-                            "head": {
-                                "sha": "abc123",
-                                "repo": {"full_name": "Nesseth-Inc/hermes-agent"},
-                            },
-                        }
-                    ],
-                }
-            ]
-        }
+        _GitHubHandler.runs_payload = {"workflow_runs": [_workflow_run(status="in_progress")]}
         _GitHubHandler.run_status_payload = {"id": 987, "status": "completed", "head_sha": "abc123"}
 
         result = self._run(wait_seconds=2, poll_interval=1)
@@ -292,6 +270,63 @@ class LabelRerunTests(unittest.TestCase):
         paths = [(r["method"], r["path"]) for r in _GitHubHandler.requests]
         self.assertIn(("GET", "/repos/Nesseth-Inc/hermes-agent/actions/runs/987"), paths)
         self.assertIn(("POST", "/repos/Nesseth-Inc/hermes-agent/actions/runs/987/rerun-failed-jobs"), paths)
+
+
+    def test_run_must_be_bound_to_pr_number_and_head_sha(self) -> None:
+        _GitHubHandler.runs_payload = {
+            "workflow_runs": [
+                _workflow_run(run_id=986, pull_requests=[_workflow_pr_entry(number=124)]),
+                _workflow_run(run_id=987, head_sha="different", pull_requests=[_workflow_pr_entry(sha="different")]),
+            ]
+        }
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("No matching CI run found", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_matching_run_on_later_page_is_rerun(self) -> None:
+        _GitHubHandler.paginated_runs = [
+            ({"workflow_runs": [_workflow_run(run_id=986, head_sha="abc123", pull_requests=[_workflow_pr_entry(number=124)])]}, 200),
+            ({"workflow_runs": [_workflow_run(run_id=987)]}, 200),
+        ]
+
+        result = self._run(path="")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lookup_pages = [
+            r["query"].get("page", ["1"])[0]
+            for r in _GitHubHandler.requests
+            if r["path"].endswith("/workflows/ci.yml/runs")
+        ]
+        self.assertEqual(lookup_pages, ["1", "2"])
+        self.assertTrue(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_later_page_no_match_fails_closed(self) -> None:
+        _GitHubHandler.paginated_runs = [
+            ({"workflow_runs": [_workflow_run(run_id=986, pull_requests=[_workflow_pr_entry(number=124)])]}, 200),
+            ({"workflow_runs": [_workflow_run(run_id=985, pull_requests=[_workflow_pr_entry(number=125)])]}, 200),
+        ]
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("No matching CI run found", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
+
+    def test_later_page_api_failure_fails_closed(self) -> None:
+        _GitHubHandler.paginated_runs = [
+            ({"workflow_runs": [_workflow_run(run_id=986, pull_requests=[_workflow_pr_entry(number=124)])]}, 200),
+            ({"message": "rate limited"}, 503),
+        ]
+
+        result = self._run()
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("GitHub API returned HTTP 503", result.stderr)
+        self.assertNotIn("secret-token", result.stderr)
+        self.assertFalse(any(r["method"] == "POST" for r in _GitHubHandler.requests))
 
     def test_rerun_api_failure_fails_closed(self) -> None:
         _GitHubHandler.rerun_status = 403
