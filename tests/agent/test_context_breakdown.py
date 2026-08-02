@@ -13,6 +13,7 @@ def _make_agent(
     tools: list | None = None,
     context_length: int = 200_000,
     last_prompt_tokens: int = 0,
+    memory_auto_injection: dict | None = None,
 ):
     agent = MagicMock()
     agent.model = "openai/gpt-5.4"
@@ -28,6 +29,7 @@ def _make_agent(
         context_length=context_length,
         last_prompt_tokens=last_prompt_tokens,
     )
+    agent._last_memory_auto_injection = memory_auto_injection or {}
     return agent, {"stable": stable, "context": context, "volatile": volatile}
 
 
@@ -49,6 +51,25 @@ def test_breakdown_includes_major_categories():
     assert data["context_max"] == 200_000
     assert data["estimated_total"] > 0
 
+
+def test_breakdown_includes_sanitized_auto_memory_metrics():
+    agent, parts = _make_agent(
+        memory_auto_injection={
+            "injected_chars": 800,
+            "estimated_tokens": 200,
+            "total_max_chars": 3000,
+            "provider_reports": [
+                {"provider": "honcho", "api_call_count": 1, "timeout_count": 0}
+            ],
+        }
+    )
+
+    with patch("agent.system_prompt.build_system_prompt_parts", return_value=parts):
+        data = compute_session_context_breakdown(agent, [])
+
+    memory = next(item for item in data["categories"] if item["id"] == "memory")
+    assert memory["tokens"] == 200
+    assert data["memory_auto_injection"]["injected_chars"] == 800
 
 
 # ── /context renderers (pure functions over the payload) ────────────────────
@@ -75,6 +96,7 @@ def _payload(**overrides):
         "context_used": 50_000,
         "estimated_total": 50_000,
         "model": "openai/gpt-test",
+        "memory_auto_injection": {},
     }
     base.update(overrides)
     return base
@@ -112,6 +134,20 @@ def test_breakdown_lines_grid_toggle():
         assert "/context all" in text
 
 
+def test_category_lines_render_auto_memory_counts():
+    lines = render_context_category_lines(_payload(
+        memory_auto_injection={
+            "injected_chars": 1200,
+            "total_max_chars": 3000,
+            "provider_reports": [
+                {"api_call_count": 1, "timeout_count": 1},
+                {"api_call_count": 0, "timeout_count": 0},
+            ],
+        }
+    ))
+    text = "\n".join(lines)
+    assert "auto memory injected: 1,200/3,000 chars" in text
+    assert "1 provider call(s), 1 timeout(s)" in text
 
 
 def test_details_lines_caps_listing():
