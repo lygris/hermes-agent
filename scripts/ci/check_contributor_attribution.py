@@ -39,7 +39,12 @@ GITHUB_ID_LOGIN_NOREPLY_RE = re.compile(r"\+.*@users\.noreply\.github\.com\Z", r
 
 
 def run_git(args: list[str]) -> str:
-    return subprocess.check_output(["git", *args], cwd=REPO_ROOT, text=True).strip()
+    return subprocess.check_output(
+        ["git", *args],
+        cwd=REPO_ROOT,
+        text=True,
+        encoding="utf-8",
+    ).strip()
 
 
 def is_ignored_email(email: str) -> bool:
