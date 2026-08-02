@@ -161,3 +161,123 @@ toolsets:
     assert "web" in resolved
     assert "kanban" in resolved  # recovered worker lifecycle surface
     assert resolved != ["kanban"]
+
+
+def test_default_spawn_honors_profile_disabled_toolsets_before_pinning(monkeypatch, tmp_path):
+    """Worker argv must not re-enable MCP servers disabled by the assignee profile."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "copilot-work"
+    profile.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text(
+        """
+platform_toolsets:
+  cli:
+    - terminal
+mcp_servers:
+  local-mcp:
+    url: http://root-only.example.invalid/mcp
+fallback_model:
+  provider: root-legacy
+  model: stale-root-fallback
+""".lstrip(),
+        encoding="utf-8",
+    )
+    profile.joinpath("config.yaml").write_text(
+        """
+platform_toolsets:
+  cli:
+    - terminal
+mcp_servers:
+  local-mcp:
+    url: http://profile-local.example.invalid/mcp
+agent:
+  # `hermes config set agent.disabled_toolsets '["local-mcp"]'` can leave a
+  # JSON-looking scalar in older configs; it must still disable the toolset.
+  disabled_toolsets: '["local-mcp"]'
+fallback_providers: []
+""".lstrip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    captured = {}
+
+    class FakeProc:
+        pid = 4245
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["cmd"] = list(cmd)
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    pid = kb._default_spawn(_make_task(kb, assignee="copilot-work"), str(workspace))
+
+    assert pid == 4245
+    assert captured["env"]["HERMES_HOME"] == str(profile)
+    pinned = captured["cmd"][captured["cmd"].index("--toolsets") + 1].split(",")
+    assert "terminal" in pinned
+    assert "kanban" in pinned
+    assert "local-mcp" not in pinned
+
+
+def test_default_spawn_profile_empty_fallback_chain_does_not_inherit_root_legacy(monkeypatch, tmp_path):
+    """The spawned worker's profile HERMES_HOME must keep an empty fallback chain empty."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "copilot-work"
+    profile.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text(
+        """
+fallback_model:
+  provider: root-legacy
+  model: stale-root-fallback
+platform_toolsets:
+  cli:
+    - terminal
+""".lstrip(),
+        encoding="utf-8",
+    )
+    profile.joinpath("config.yaml").write_text(
+        """
+fallback_providers: []
+platform_toolsets:
+  cli:
+    - terminal
+""".lstrip(),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from hermes_cli.config import load_config
+    from hermes_cli.fallback_config import get_fallback_chain
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    captured = {}
+
+    class FakeProc:
+        pid = 4246
+
+    def fake_popen(cmd, *args, **kwargs):
+        captured["env"] = dict(kwargs.get("env") or {})
+        return FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    kb._default_spawn(_make_task(kb, assignee="copilot-work"), str(workspace))
+
+    assert captured["env"]["HERMES_HOME"] == str(profile)
+    token = set_hermes_home_override(captured["env"]["HERMES_HOME"])
+    try:
+        assert get_fallback_chain(load_config()) == []
+    finally:
+        reset_hermes_home_override(token)

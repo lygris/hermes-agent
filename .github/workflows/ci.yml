@@ -38,7 +38,7 @@ jobs:
   # ─────────────────────────────────────────────────────────────────────
   detect:
     name: Detect affected areas
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 10
     outputs:
       python: ${{ steps.classify.outputs.python }}
@@ -181,7 +181,7 @@ jobs:
     name: CI review comment (live)
     needs: [detect, review-labels, lockfile-diff, supply-chain, osv-scanner, uv-lockfile, history-check, contributor-check, e2e-desktop]
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork != true
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 40
     steps:
       - name: Checkout code
@@ -245,8 +245,9 @@ jobs:
 
   # ─────────────────────────────────────────────────────────────────────
   # Gate: runs after everything. ``if: always()`` ensures it reports a
-  # status even when some deps were skipped. Only actual ``failure``
-  # results cause it to fail; ``skipped`` is treated as success.
+  # status even when some deps were skipped. Only ``success`` and intentional
+  # ``skipped`` results are accepted; cancelled, timed-out, or other terminal
+  # states fail closed.
   #
   # Branch protection should require ONLY this check.
   #
@@ -274,7 +275,7 @@ jobs:
       # we don't require docker to pass rn because it's so slow lol
       # - docker
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 10
     outputs:
       needs-json: ${{ steps.evaluate.outputs.needs-json }}
@@ -292,13 +293,19 @@ jobs:
           print(f'needs-json={json.dumps(compact)}')
           with open('$GITHUB_OUTPUT', 'a') as f:
               f.write(f'needs-json={json.dumps(compact)}\n')
-          failed = [name for name, info in needs.items() if info['result'] == 'failure']
+          blocked = [
+              name for name, info in needs.items()
+              if info['result'] not in ('success', 'skipped')
+          ]
           for name, info in sorted(needs.items()):
               result = info['result']
               icon = '✅' if result in ('success', 'skipped') else '❌'
               print(f'{icon} {name}: {result}')
-          if failed:
-              print(f'::error::{len(failed)} job(s) failed: {\", \".join(failed)}')
+          if blocked:
+              details = ', '.join(
+                  f'{name}={needs[name][\"result\"]}' for name in blocked
+              )
+              print(f'::error::{len(blocked)} required job(s) did not succeed: {details}')
               sys.exit(1)
           print('All checks passed (or were skipped)')
           "
@@ -316,7 +323,7 @@ jobs:
     name: CI timing report
     needs: [all-checks-pass, docker]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 10
     steps:
       - name: Checkout code

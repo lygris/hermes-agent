@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { ActionStatus } from '@/components/ui/action-status'
 import { Button } from '@/components/ui/button'
@@ -49,11 +49,22 @@ export function ConfirmDialog({
   const { t } = useI18n()
   const [status, setStatus] = useState<'done' | 'idle' | 'saving'>('idle')
   const [error, setError] = useState<null | string>(null)
+  const closeTimerRef = useRef<number | null>(null)
   const busy = status === 'saving' || status === 'done'
   const resolvedConfirmLabel = confirmLabel ?? t.common.confirm
   const resolvedBusyLabel = busyLabel ?? t.common.loading
   const resolvedDoneLabel = doneLabel ?? t.common.done
   const resolvedCancelLabel = cancelLabel ?? t.common.cancel
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref cleanup (see eslint rule comment)
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+        closeTimerRef.current = null
+      }
+    }
+  }, [])
 
   useEffect(() => {
     if (open) {
@@ -85,7 +96,13 @@ export function ConfirmDialog({
     try {
       await onConfirm()
       setStatus('done')
-      window.setTimeout(onClose, 600)
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+      }
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null
+        onClose()
+      }, 600)
     } catch (err) {
       setStatus('idle')
       setError(err instanceof Error ? err.message : t.errors.genericFailure)

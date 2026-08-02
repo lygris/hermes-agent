@@ -1749,7 +1749,7 @@ def run_kanban_goal_loop(
                 _log(f"kanban goal loop: task {task_id} judged done but worker won't finalize; blocking")
                 try:
                     block_fn(
-                        f"Goal-mode worker's output looked complete but it never "
+                        f"review-required: Goal-mode worker's output looked complete but it never "
                         f"called kanban_complete after a finalize nudge ({reason})."
                     )
                 except Exception as exc:
@@ -1765,7 +1765,7 @@ def run_kanban_goal_loop(
             _log(f"kanban goal loop: task {task_id} exhausted {turns_used}/{max_turns} turns; blocking")
             try:
                 block_fn(
-                    f"Goal-mode worker exhausted its turn budget "
+                    f"review-required: Goal-mode worker exhausted its turn budget "
                     f"({turns_used}/{max_turns}) without completing the task. "
                     f"Last judge verdict: {_truncate(reason, 300)}"
                 )

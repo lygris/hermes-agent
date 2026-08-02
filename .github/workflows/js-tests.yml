@@ -7,7 +7,7 @@ on:
 jobs:
   workspaces:
     name: List npm workspaces
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 20
     outputs:
       checks: ${{ steps.set-matrix.outputs.checks }}
@@ -51,7 +51,7 @@ jobs:
   check:
     name: ${{ matrix.package }} / ${{ matrix.script }}
     needs: workspaces
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 20
     strategy:
       matrix:
@@ -63,6 +63,8 @@ jobs:
         with:
           node-version: 22
           cache: npm
+      - name: Install native build tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq make g++ python3
       - uses: ./.github/actions/retry
         with:
           command: npm ci

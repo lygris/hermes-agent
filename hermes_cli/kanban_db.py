@@ -3559,8 +3559,14 @@ def add_comment(
             "VALUES (?, ?, ?, ?)",
             (task_id, author.strip(), body.strip(), now),
         )
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
-        return int(cur.lastrowid or 0)
+        comment_id = int(cur.lastrowid or 0)
+        _append_event(
+            conn,
+            task_id,
+            "commented",
+            {"author": author, "len": len(body), "comment_id": comment_id},
+        )
+        return comment_id
 
 
 def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
@@ -4949,6 +4955,67 @@ def complete_task(
     return True
 
 
+def supersede_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: str,
+    metadata: Optional[dict] = None,
+) -> bool:
+    """Move a stale/duplicate task to an auditable terminal superseded state.
+
+    Supersession is intentionally distinct from successful completion: it means
+    this card should not spawn more workers because another card / external PR
+    already owns the remaining work.  ``archived`` is terminal for dependency
+    gating (same as ``done``) without pretending this worker completed the
+    original acceptance criteria.
+    """
+    now = int(time.time())
+    clean_reason = (reason or "superseded").strip() or "superseded"
+    with write_txn(conn):
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status       = 'archived',
+                   result       = ?,
+                   completed_at = ?,
+                   claim_lock   = NULL,
+                   claim_expires= NULL,
+                   worker_pid   = NULL,
+                   block_kind   = NULL,
+                   block_recurrences = 0
+             WHERE id = ?
+               AND status IN ('todo', 'ready', 'running', 'blocked', 'review')
+            """,
+            (clean_reason, now, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _end_run(
+            conn, task_id,
+            outcome="superseded", status="archived",
+            summary=clean_reason,
+            metadata=metadata,
+        )
+        if run_id is None:
+            run_id = _synthesize_ended_run(
+                conn, task_id,
+                outcome="superseded",
+                summary=clean_reason,
+                metadata=metadata,
+            )
+        _append_event(
+            conn,
+            task_id,
+            "superseded",
+            {"reason": clean_reason, "metadata": metadata or None},
+            run_id=run_id,
+        )
+    recompute_ready(conn)
+    _cleanup_workspace(conn, task_id)
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Workspace / tmux cleanup
 # ---------------------------------------------------------------------------
@@ -5628,9 +5695,19 @@ def block_task(
         # means: blocked → unblocked → about-to-re-block for the same cause.
         # An un-typed (None) block compares as "same" to a prior un-typed block.
         same_cause = prev_kind == kind
-        recurrences = prev_recurrences + 1 if same_cause else 1
+        review_checkpoint = _is_review_required_reason(reason)
+        if review_checkpoint:
+            # ``review-required:`` is a deliberate checkpoint awaiting eyes on
+            # produced work, not a recurring unresolved blocker.  Humans may
+            # unblock/re-run a card several times as review feedback lands;
+            # that must not trip the unblock-loop breaker and route the task to
+            # triage. Genuine needs_input/capability/transient blockers still
+            # use the recurrence counter below.
+            recurrences = 1
+        else:
+            recurrences = prev_recurrences + 1 if same_cause else 1
 
-        if recurrences >= BLOCK_RECURRENCE_LIMIT:
+        if not review_checkpoint and recurrences >= BLOCK_RECURRENCE_LIMIT:
             # Loop detected — stop letting the unblocker spin this task. Route
             # to triage for a human-in-the-loop decision instead of blocked.
             cur = conn.execute(
@@ -6687,11 +6764,206 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
+# A ready task with an already-open PR should not sit in the dispatcher queue
+# forever, emitting ``respawn_guarded(active_pr)`` once per tick. Give operators
+# one visible guard event, then move the duplicate/stale owner through an
+# explicit terminal supersession path on the next tick. Explicit human requeue
+# events after the PR comment still win and allow a deliberate follow-up run.
+_RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT = 2
+
 # Pattern matching a GitHub PR URL in task comments.
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+_RESPAWN_GUARD_PR_HANDOFF_RE = re.compile(
+    r"(^\s*review-required(?:\s+handoff)?\s*:)|"
+    r"(\b(?:pr|pull request)\s+opened\s*:)|"
+    r"(\bopened\s+(?:pr|pull request)\b)|"
+    r"(\"(?:pr_url|pull_request_url)\"\s*:)",
+    re.IGNORECASE,
+)
+
+_REVIEW_REQUIRED_RE = re.compile(r"^\s*review-required\s*:", re.IGNORECASE)
+
+
+def _is_review_required_reason(reason: Optional[str]) -> bool:
+    """Return True for the conventional human-review checkpoint prefix."""
+    return bool(reason and _REVIEW_REQUIRED_RE.search(str(reason)))
+
+
+def _is_structured_pr_handoff(body: str) -> bool:
+    """True when a PR URL appears in a completion/review handoff shape.
+
+    The active-PR guard is allowed to terminalize a duplicate owner, so a bare
+    GitHub PR URL in normal discussion is too broad as an authority signal.
+    Keep the guard scoped to conventional worker handoffs / PR-open notices.
+    """
+    return bool(_RESPAWN_GUARD_PR_HANDOFF_RE.search(body or ""))
+
+
+def _comment_event_id_for_comment(
+    conn: sqlite3.Connection,
+    task_id: str,
+    comment_id: int,
+    timestamp: int,
+) -> int:
+    """Return the durable ``task_events`` cursor for one comment row.
+
+    Comments and events both store integer seconds.  ``add_comment`` also
+    appends a ``commented`` event in the same transaction.  New events carry
+    ``comment_id`` in the payload for an exact join.  Older rows did not, so
+    fall back to matching the Nth same-second comment to the Nth same-second
+    ``commented`` event, which is the insertion order produced by ``add_comment``.
+    """
+    if not timestamp or not comment_id:
+        return 0
+    event_rows = conn.execute(
+        "SELECT id, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'commented' AND created_at = ?",
+        (task_id, int(timestamp)),
+    ).fetchall()
+    for row in event_rows:
+        payload = row["payload"]
+        if not payload:
+            continue
+        try:
+            data = json.loads(payload)
+        except Exception:
+            continue
+        if int(data.get("comment_id") or 0) == int(comment_id):
+            return int(row["id"] or 0)
+
+    comment_rows = conn.execute(
+        "SELECT id FROM task_comments "
+        "WHERE task_id = ? AND created_at = ? ORDER BY id ASC",
+        (task_id, int(timestamp)),
+    ).fetchall()
+    same_second_comment_ids = [int(row["id"] or 0) for row in comment_rows]
+    try:
+        index = same_second_comment_ids.index(int(comment_id))
+    except ValueError:
+        return 0
+    if index >= len(event_rows):
+        return 0
+    return int(event_rows[index]["id"] or 0)
+
+
+def _recent_pr_refs(
+    conn: sqlite3.Connection,
+    task_id: str,
+    cutoff: int,
+) -> tuple[list[str], int, int]:
+    """Return ``(ordered_pr_urls, latest_comment_at, latest_comment_event_id)``.
+
+    Only structured worker/review handoffs count.  The event id is the durable
+    same-second ordering cursor used to distinguish an explicit requeue that
+    happened after the handoff from an older event with the same timestamp.
+    """
+    urls: list[str] = []
+    seen: set[str] = set()
+    latest_at = 0
+    latest_event_id = 0
+    latest_order_cursor = (0, 0)
+    rows = conn.execute(
+        "SELECT id, body, created_at FROM task_comments "
+        "WHERE task_id = ? AND created_at >= ? ORDER BY created_at ASC, id ASC",
+        (task_id, cutoff),
+    ).fetchall()
+    for row in rows:
+        body = row["body"] or ""
+        if not _is_structured_pr_handoff(body):
+            continue
+        matches = _RESPAWN_GUARD_PR_URL_RE.findall(body)
+        if not matches:
+            continue
+        comment_id = int(row["id"] or 0)
+        comment_at = int(row["created_at"] or 0)
+        comment_event_id = _comment_event_id_for_comment(
+            conn, task_id, comment_id, comment_at,
+        )
+        order_cursor = (comment_at, comment_event_id or comment_id)
+        if order_cursor >= latest_order_cursor:
+            latest_order_cursor = order_cursor
+            latest_at = comment_at
+            latest_event_id = comment_event_id
+        for url in matches:
+            normalized = url.rstrip(".,;:!?)]}")
+            key = normalized.lower()
+            if key not in seen:
+                seen.add(key)
+                urls.append(normalized)
+    return urls, latest_at, latest_event_id
+
+
+def _has_explicit_requeue_after(
+    conn: sqlite3.Connection,
+    task_id: str,
+    timestamp: int,
+    event_id: int = 0,
+) -> bool:
+    """True when an operator explicitly asked for a fresh run after *timestamp*."""
+    if not timestamp:
+        return False
+    if event_id:
+        row = conn.execute(
+            "SELECT 1 FROM task_events "
+            "WHERE task_id = ? "
+            "AND (created_at > ? OR (created_at = ? AND id > ?)) "
+            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed') "
+            "LIMIT 1",
+            (task_id, int(timestamp), int(timestamp), int(event_id)),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM task_events "
+            "WHERE task_id = ? AND created_at > ? "
+            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed') "
+            "LIMIT 1",
+            (task_id, int(timestamp)),
+        ).fetchone()
+    return row is not None
+
+
+def _active_pr_supersession_metadata(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    now: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Return supersession metadata if an active-PR guard should terminalize.
+
+    The first active-pr tick remains a visible diagnostic.  On the second tick
+    without any explicit requeue after the PR handoff, the ready card is no
+    longer useful work; archive it as ``superseded`` so it cannot emit the same
+    guard forever.  A human ``unblock``/``promote``/status move after the PR
+    comment resets the decision and lets the dispatcher spawn a deliberate
+    amendment run.
+    """
+    now = int(now or time.time())
+    cutoff = now - _RESPAWN_GUARD_PR_WINDOW
+    pr_urls, latest_pr_at, latest_pr_event_id = _recent_pr_refs(conn, task_id, cutoff)
+    if not pr_urls or _has_explicit_requeue_after(
+        conn, task_id, latest_pr_at, latest_pr_event_id,
+    ):
+        return None
+    prior_guards = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_events "
+        "WHERE task_id = ? AND kind = 'respawn_guarded' "
+        "AND created_at >= ? AND payload LIKE '%active_pr%'",
+        (task_id, latest_pr_at),
+    ).fetchone()
+    prior_count = int(prior_guards["n"] if prior_guards else 0)
+    if prior_count + 1 < _RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT:
+        return None
+    return {
+        "reason": "active_pr_guard_terminal_limit",
+        "pr_urls": pr_urls,
+        "latest_pr_comment_at": latest_pr_at,
+        "prior_active_pr_guards": prior_count,
+        "limit": _RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT,
+    }
 
 
 @dataclass
@@ -6740,7 +7012,12 @@ class DispatchResult:
 
     Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
     ``"recent_success"`` (completed run within guard window),
-    ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    ``"active_pr"`` (recent PR URL in comments).
+    """
+    superseded: list[str] = field(default_factory=list)
+    """Ready tasks terminalized by dispatcher reconciliation because an
+    existing PR/successor already owns the work. These are auditable archived
+    terminal states, not silent respawn skips."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released back to ``ready`` WITHOUT
@@ -8039,13 +8316,16 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    Exception: an explicit requeue after the PR handoff is a deliberate
+    #    amendment/retry request and must not be trapped by the PR guard.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
-    for c in conn.execute(
-        "SELECT body FROM task_comments WHERE task_id = ? AND created_at >= ?",
-        (task_id, pr_cutoff),
-    ).fetchall():
-        if c["body"] and _RESPAWN_GUARD_PR_URL_RE.search(c["body"]):
-            return "active_pr"
+    pr_urls, latest_pr_at, latest_pr_event_id = _recent_pr_refs(conn, task_id, pr_cutoff)
+    if pr_urls:
+        if _has_explicit_requeue_after(
+            conn, task_id, latest_pr_at, latest_pr_event_id,
+        ):
+            return None
+        return "active_pr"
 
     return None
 
@@ -8412,6 +8692,21 @@ def _dispatch_once_locked(
         # blocks via the normal path rather than on first occurrence.
         guard_reason = check_respawn_guard(conn, row["id"])
         if guard_reason is not None:
+            if guard_reason == "active_pr" and not dry_run:
+                supersession = _active_pr_supersession_metadata(conn, row["id"])
+                if supersession is not None:
+                    reason = (
+                        "Superseded: task already has an active PR handoff and "
+                        "kept returning to ready without an explicit post-PR requeue."
+                    )
+                    if supersede_task(
+                        conn,
+                        row["id"],
+                        reason=reason,
+                        metadata=supersession,
+                    ):
+                        result.superseded.append(row["id"])
+                        continue
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was
             # skipped when reading `hermes kanban tail` — without
