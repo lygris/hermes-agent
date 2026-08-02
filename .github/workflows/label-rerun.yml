@@ -30,10 +30,14 @@ jobs:
     runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 40
     steps:
-      - name: Checkout trusted helper
+      - name: Checkout reviewed PR helper
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          # The helper is introduced by the PR being reviewed, so the default
+          # branch may not contain it yet. This workflow only runs after the
+          # maintainer-applied ci-reviewed label and the helper revalidates the
+          # live PR head before rerunning any failed jobs.
+          ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
       - name: Wait for CI run to finish, then rerun failed jobs
