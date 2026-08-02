@@ -6998,6 +6998,17 @@ class DispatchResult:
     subsequent tick when the assignee has capacity. Separate bucket so
     telemetry / dashboards can show "this profile is busy" vs
     "task is genuinely stuck"."""
+    skipped_pool_capped: list[tuple[str, str, str, int, int]] = field(default_factory=list)
+    """Tasks deferred because their assignee's shared resource pool is at cap.
+
+    Each entry is ``(task_id, assignee, pool_name, current_running_count, cap)``.
+    Pool caps are more specific than per-profile caps for deployments where
+    multiple Hermes profiles share a scarce backend (for example one local GPU
+    model endpoint)."""
+    cap_config_warnings: list[str] = field(default_factory=list)
+    """Non-fatal validation warnings for cap configuration (unknown profile
+    names, invalid mapping entries, duplicate pool membership). They surface in
+    CLI/JSON/log diagnostics but never block dispatch of otherwise valid work."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -8387,6 +8398,110 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _normalize_dispatch_caps(
+    *,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, int], dict[str, tuple[str, int]], list[str]]:
+    """Validate and normalize profile/pool dispatcher caps.
+
+    Returns ``(profile_caps, pool_caps_by_profile, warnings)``. Invalid or
+    unknown profile entries are warnings rather than hard failures so a typo in
+    one diagnostic-only cap does not stop unrelated workers from dispatching.
+    """
+    warnings: list[str] = []
+    profile_caps: dict[str, int] = {}
+    pool_caps: dict[str, tuple[str, int]] = {}
+
+    def _valid_profile(name: str) -> bool:
+        try:
+            from hermes_cli.profiles import profile_exists  # type: ignore
+
+            return bool(profile_exists(name))
+        except Exception:
+            return True
+
+    def _parse_cap(value: Any) -> Optional[int]:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed >= 1 else None
+
+    if isinstance(max_in_progress_by_profile, dict):
+        for raw_name, raw_cap in max_in_progress_by_profile.items():
+            name = str(raw_name or "").strip()
+            if not name:
+                warnings.append("kanban.max_in_progress_by_profile contains an empty profile name; ignoring")
+                continue
+            cap = _parse_cap(raw_cap)
+            if cap is None:
+                warnings.append(
+                    f"kanban.max_in_progress_by_profile.{name}={raw_cap!r} is not a positive integer; ignoring"
+                )
+                continue
+            if not _valid_profile(name):
+                warnings.append(
+                    f"kanban.max_in_progress_by_profile references unknown profile {name!r}; ignoring"
+                )
+                continue
+            profile_caps[name] = cap
+    elif max_in_progress_by_profile is not None:
+        warnings.append("kanban.max_in_progress_by_profile must be a mapping; ignoring")
+
+    if isinstance(max_in_progress_pools, dict):
+        for raw_pool, raw_cfg in max_in_progress_pools.items():
+            pool_name = str(raw_pool or "").strip()
+            if not pool_name:
+                warnings.append("kanban.max_in_progress_pools contains an empty pool name; ignoring")
+                continue
+            if not isinstance(raw_cfg, dict):
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name} must be a mapping; ignoring"
+                )
+                continue
+            cap = _parse_cap(
+                raw_cfg.get("max_in_progress", raw_cfg.get("cap"))
+            )
+            if cap is None:
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name}.max_in_progress is not a positive integer; ignoring"
+                )
+                continue
+            profiles = raw_cfg.get("profiles", [])
+            if isinstance(profiles, str):
+                profiles = [profiles]
+            if not isinstance(profiles, (list, tuple, set)):
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name}.profiles must be a list; ignoring"
+                )
+                continue
+            for raw_name in profiles:
+                name = str(raw_name or "").strip()
+                if not name:
+                    warnings.append(
+                        f"kanban.max_in_progress_pools.{pool_name} contains an empty profile name; ignoring"
+                    )
+                    continue
+                if not _valid_profile(name):
+                    warnings.append(
+                        f"kanban.max_in_progress_pools.{pool_name} references unknown profile {name!r}; ignoring"
+                    )
+                    continue
+                if name in pool_caps:
+                    old_pool, _old_cap = pool_caps[name]
+                    warnings.append(
+                        f"profile {name!r} appears in multiple kanban.max_in_progress_pools ({old_pool!r}, {pool_name!r}); keeping {old_pool!r}"
+                    )
+                    continue
+                pool_caps[name] = (pool_name, cap)
+    elif max_in_progress_pools is not None:
+        warnings.append("kanban.max_in_progress_pools must be a mapping; ignoring")
+
+    return profile_caps, pool_caps, warnings
+
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -8400,6 +8515,8 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -8434,6 +8551,8 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
+            max_in_progress_pools=max_in_progress_pools,
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -8450,6 +8569,8 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
+            max_in_progress_pools=max_in_progress_pools,
         )
         # Still under the dispatch lock: opportunistically truncate the WAL
         # at a coarse interval so it cannot grow unbounded between restarts.
@@ -8470,6 +8591,8 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -8563,26 +8686,42 @@ def _dispatch_once_locked(
         if max_spawn is None or max_spawn > remaining:
             max_spawn = remaining
     spawned = 0
-    # Per-profile concurrency cap (#21582): when set, track how many
-    # workers each assignee already has in flight, and refuse to spawn
-    # when this would push that assignee past the cap. Prevents
-    # fan-out workloads from melting a single profile's local model /
-    # API quota / browser pool while leaving other profiles idle.
-    # Tasks blocked this way go to skipped_per_profile_capped (not
-    # skipped_unassigned — the operator-actionable signal is different:
-    # "this profile is busy, try again later" not "this needs routing").
-    _per_profile_cap = max_in_progress_per_profile if (
+    # Per-profile and pool concurrency caps. Precedence:
+    # 1. max_in_progress_pools — shared resource pools across profiles
+    # 2. max_in_progress_by_profile — profile-specific mapping
+    # 3. max_in_progress_per_profile — legacy scalar fallback
+    # 4. max_in_progress / max_spawn — existing board-wide caps above
+    _legacy_per_profile_cap = max_in_progress_per_profile if (
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
+    _per_profile_caps, _pool_caps, _cap_warnings = _normalize_dispatch_caps(
+        max_in_progress_by_profile=max_in_progress_by_profile,
+        max_in_progress_pools=max_in_progress_pools,
+    )
+    result.cap_config_warnings.extend(_cap_warnings)
     _per_profile_running: dict[str, int] = {}
-    if _per_profile_cap is not None:
+    if _legacy_per_profile_cap is not None or _per_profile_caps:
         for prow in conn.execute(
             "SELECT assignee, COUNT(*) AS n FROM tasks "
             "WHERE status = 'running' AND assignee IS NOT NULL "
             "GROUP BY assignee"
         ):
             _per_profile_running[prow["assignee"]] = int(prow["n"])
+    _pool_running: dict[str, int] = {}
+    if _pool_caps:
+        _pool_names = sorted({pool_name for pool_name, _ in _pool_caps.values()})
+        _pool_running = {pool_name: 0 for pool_name in _pool_names}
+        for prow in conn.execute(
+            "SELECT assignee, COUNT(*) AS n FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL "
+            "GROUP BY assignee"
+        ):
+            pool_entry = _pool_caps.get(prow["assignee"])
+            if pool_entry is None:
+                continue
+            pool_name, _cap = pool_entry
+            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + int(prow["n"])
     # Normalize default_assignee once: empty/whitespace string → None so the
     # rest of the loop can use ``if default_assignee:`` as a single check.
     # We also resolve profile_exists once here for the same reason.
@@ -8599,6 +8738,39 @@ def _dispatch_once_locked(
             # bucket it as nonspawnable if the profile genuinely isn't
             # there, with the existing diagnostic.
             _default_assignee_resolved = True
+    def _profile_cap_for(assignee: Optional[str]) -> Optional[int]:
+        if not assignee:
+            return None
+        return _per_profile_caps.get(assignee, _legacy_per_profile_cap)
+
+    def _cap_allows(task_id: str, assignee: str) -> bool:
+        pool_entry = _pool_caps.get(assignee)
+        if pool_entry is not None:
+            pool_name, pool_cap = pool_entry
+            current = _pool_running.get(pool_name, 0)
+            if current >= pool_cap:
+                result.skipped_pool_capped.append(
+                    (task_id, assignee, pool_name, current, pool_cap)
+                )
+                return False
+        per_profile_cap = _profile_cap_for(assignee)
+        if per_profile_cap is not None:
+            current = _per_profile_running.get(assignee, 0)
+            if current >= per_profile_cap:
+                result.skipped_per_profile_capped.append((task_id, assignee, current))
+                return False
+        return True
+
+    def _record_cap_spawn(assignee: Optional[str]) -> None:
+        if not assignee:
+            return
+        if _profile_cap_for(assignee) is not None:
+            _per_profile_running[assignee] = _per_profile_running.get(assignee, 0) + 1
+        pool_entry = _pool_caps.get(assignee)
+        if pool_entry is not None:
+            pool_name, _pool_cap = pool_entry
+            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + 1
+
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
@@ -8669,19 +8841,8 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
-        # Per-profile concurrency cap (#21582): even if there's global
-        # headroom, refuse to spawn for an assignee that's already at
-        # its in-flight cap. Prevents one profile's local model / API
-        # quota / browser pool from being overwhelmed by a fan-out
-        # while the global max_in_progress / max_spawn caps still allow
-        # work on OTHER profiles.
-        if _per_profile_cap is not None:
-            current = _per_profile_running.get(row_assignee, 0)
-            if current >= _per_profile_cap:
-                result.skipped_per_profile_capped.append(
-                    (row["id"], row_assignee, current)
-                )
-                continue
+        if not _cap_allows(row["id"], row_assignee):
+            continue
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
         # blocker (quota / auth). The guard defers the spawn this tick so
@@ -8720,14 +8881,10 @@ def _dispatch_once_locked(
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
-            # Increment per-profile counter even in dry_run so the cap
-            # check sees the would-be spawn on subsequent iterations.
-            # Without this, dry_run reports every task as spawnable and
-            # under-reports the capped subset (#21582).
-            if _per_profile_cap is not None and row_assignee:
-                _per_profile_running[row_assignee] = (
-                    _per_profile_running.get(row_assignee, 0) + 1
-                )
+            # Increment counters even in dry_run so later iterations see the
+            # would-be spawn and report capped work accurately.
+            if row_assignee:
+                _record_cap_spawn(row_assignee)
             continue
         claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8776,13 +8933,9 @@ def _dispatch_once_locked(
             # complete_task).
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
-            # Track the new in-flight count for this profile so later
-            # iterations in this same tick respect the per-profile cap
-            # (#21582). Subsequent ticks re-query from the DB.
-            if _per_profile_cap is not None and claimed.assignee:
-                _per_profile_running[claimed.assignee] = (
-                    _per_profile_running.get(claimed.assignee, 0) + 1
-                )
+            # Track the new in-flight counts so later iterations in this same
+            # tick respect both per-profile and shared-pool caps.
+            _record_cap_spawn(claimed.assignee)
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),
@@ -8818,8 +8971,11 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if not _cap_allows(row["id"], row["assignee"]):
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
+            _record_cap_spawn(row["assignee"])
             continue
         claimed = claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8864,6 +9020,7 @@ def _dispatch_once_locked(
                 _set_worker_pid(conn, claimed.id, int(pid))
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
+            _record_cap_spawn(claimed.assignee)
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),

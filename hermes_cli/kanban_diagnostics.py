@@ -30,7 +30,7 @@ Design goals:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
 import json
 import time
 
@@ -320,6 +320,56 @@ def _positive_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return parsed if parsed >= 1 else default
+
+
+def cap_config_warnings(config: Optional[dict]) -> list[str]:
+    """Return non-fatal dispatcher cap configuration warnings."""
+    if not isinstance(config, dict):
+        return []
+    explicit = config.get("cap_config_warnings")
+    if isinstance(explicit, Sequence) and not isinstance(explicit, (str, bytes)):
+        return [str(item) for item in explicit if str(item)]
+    kanban_cfg = config.get("kanban") if isinstance(config.get("kanban"), dict) else {}
+    if not kanban_cfg:
+        return []
+    try:
+        from hermes_cli.kanban_db import _normalize_dispatch_caps  # type: ignore
+
+        _profile_caps, _pool_caps, warnings = _normalize_dispatch_caps(
+            max_in_progress_by_profile=kanban_cfg.get("max_in_progress_by_profile"),
+            max_in_progress_pools=kanban_cfg.get("max_in_progress_pools"),
+        )
+        return warnings
+    except Exception:
+        return []
+
+
+
+def _rule_cap_config_warnings(task, events, runs, now, cfg) -> list[Diagnostic]:
+    warnings = cap_config_warnings(cfg)
+    if not warnings:
+        return []
+    return [Diagnostic(
+        kind="kanban_cap_config_warnings",
+        severity="warning",
+        title="Kanban worker cap config has ignored entries",
+        detail=(
+            "One or more per-profile or pool cap entries are invalid or refer "
+            "to unknown profiles. The dispatcher ignores only those entries "
+            "and continues spawning otherwise valid work."
+        ),
+        actions=[DiagnosticAction(
+            kind="cli_hint",
+            label="Inspect kanban.max_in_progress_by_profile / max_in_progress_pools",
+            payload={"command": "hermes config edit"},
+            suggested=True,
+        )],
+        first_seen_at=now,
+        last_seen_at=now,
+        count=len(warnings),
+        data={"warnings": warnings},
+    )]
+
 
 
 def _rule_hallucinated_cards(task, events, runs, now, cfg) -> list[Diagnostic]:
@@ -1005,6 +1055,7 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
 _RULES: list[RuleFn] = [
     _rule_hallucinated_cards,
     _rule_triage_aux_unavailable,
+    _rule_cap_config_warnings,
     _rule_prose_phantom_refs,
     _rule_repeated_failures,
     _rule_repeated_crashes,
@@ -1019,6 +1070,7 @@ _RULES: list[RuleFn] = [
 DIAGNOSTIC_KINDS = (
     "hallucinated_cards",
     "triage_aux_unavailable",
+    "kanban_cap_config_warnings",
     "prose_phantom_refs",
     "repeated_failures",
     "repeated_crashes",

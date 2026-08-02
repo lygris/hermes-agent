@@ -228,6 +228,43 @@ kanban:
   dispatch_interval_seconds: 60    # default
 ```
 
+### Worker concurrency caps
+
+The dispatcher supports four compatible cap layers. More specific caps win:
+
+1. `kanban.max_in_progress_pools` — aggregate cap across a named pool of profiles that share a scarce backend.
+2. `kanban.max_in_progress_by_profile` — per-profile mapping.
+3. `kanban.max_in_progress_per_profile` — legacy scalar fallback for every profile.
+4. `kanban.max_in_progress` / `kanban.max_spawn` — board-wide/global caps.
+
+Example policy for a deployment where all local profiles share one GPU endpoint, while `copilot-work` may run up to three concurrent workers:
+
+```yaml
+kanban:
+  max_in_progress: 4
+  max_in_progress_per_profile: 1   # backward-compatible default fallback
+  max_in_progress_by_profile:
+    copilot-work: 3
+  max_in_progress_pools:
+    local-gpu:
+      profiles:
+        - local-work
+        - local-research
+        - local-infra
+        - local-esphome
+        - local-containers
+        - local-unraid
+      max_in_progress: 1
+    copilot:
+      profiles:
+        - copilot-work
+      max_in_progress: 3
+```
+
+Unknown profiles, invalid cap values, and duplicate pool membership are ignored with dispatcher diagnostics instead of blocking unrelated work. A task deferred by a profile or pool cap stays `ready` and is retried on the next dispatcher tick; completed, crashed, timed-out, and reclaimed tasks no longer consume cap capacity because the dispatcher reclaims them before computing running counts.
+
+Related delegated-child fan-out is controlled separately by each profile's existing `delegation.max_concurrent_children`. For the one-local-GPU policy, set the local profiles to `delegation.max_concurrent_children: 1`; `copilot-work` can keep a bounded higher value.
+
 Override the config flag at runtime via `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0`
 for debugging. Standard gateway supervision applies: run `hermes gateway
 start` directly, or wire the gateway up as a systemd user unit (see the
