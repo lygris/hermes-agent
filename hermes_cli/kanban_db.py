@@ -963,6 +963,12 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    # Explicit JSON authority consumed by hermes_cli.kanban_recovery. Stored as
+    # text so legacy callers do not accidentally treat it as free-form prose.
+    recovery_metadata: Optional[str] = None
+    # Epoch seconds before which the dispatcher should not respawn this ready
+    # task. Set by the recovery controller's bounded retry backoff.
+    recovery_not_before: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1051,6 +1057,12 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            recovery_metadata=(
+                row["recovery_metadata"] if "recovery_metadata" in keys else None
+            ),
+            recovery_not_before=(
+                row["recovery_not_before"] if "recovery_not_before" in keys else None
             ),
         )
 
@@ -1234,7 +1246,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Explicit typed metadata consumed by the disabled-by-default recovery
+    -- controller. Free-form task prose, labels, and comments are deliberately
+    -- ignored for authority; only this JSON object may authorize PR readback,
+    -- reviewer materialization, or source-only terminalization.
+    recovery_metadata    TEXT,
+    -- Backoff gate for bounded automatic retries. Ready tasks with this set in
+    -- the future are skipped by the dispatcher until the timestamp elapses.
+    recovery_not_before  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2427,6 +2447,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    if "recovery_metadata" not in cols:
+        _add_column_if_missing(conn, "tasks", "recovery_metadata", "recovery_metadata TEXT")
+
+    if "recovery_not_before" not in cols:
+        _add_column_if_missing(conn, "tasks", "recovery_not_before", "recovery_not_before INTEGER")
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2440,6 +2466,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_recovery_not_before "
+        "ON tasks(recovery_not_before)"
     )
 
     # task_events gained a run_id column; back-fill it as NULL for
@@ -8958,6 +8988,28 @@ def _dispatch_once_locked(
         # still trips the auto-block circuit breaker after failure_limit
         # consecutive failures, so a persistent auth error eventually
         # blocks via the normal path rather than on first occurrence.
+        recovery_gate = conn.execute(
+            "SELECT recovery_not_before FROM tasks WHERE id = ?",
+            (row["id"],),
+        ).fetchone()
+        if (
+            recovery_gate is not None
+            and recovery_gate["recovery_not_before"] is not None
+            and int(recovery_gate["recovery_not_before"]) > int(time.time())
+        ):
+            result.respawn_guarded.append((row["id"], "recovery_backoff"))
+            if not dry_run:
+                with write_txn(conn):
+                    _append_event(
+                        conn,
+                        row["id"],
+                        "respawn_guarded",
+                        {
+                            "reason": "recovery_backoff",
+                            "not_before": int(recovery_gate["recovery_not_before"]),
+                        },
+                    )
+            continue
         guard_reason = check_respawn_guard(conn, row["id"])
         if guard_reason is not None:
             if guard_reason == "active_pr" and not dry_run:

@@ -26,3 +26,18 @@ See also:
 
 - `docs/memory-bounded-tools-first-pilot.yaml` for the disabled synthetic comparison recipe.
 - `docs/memory-bounded-production-packet.md` for the proposed production config and rollback packet.
+- `scripts/local_memory_provider_canary.py` for a reproducible local-only canary
+  that compares the current Honcho path, a staged Honcho embedding-shim path,
+  Mem0 OSS tools-only semantics, and the disabled Hindsight fixture harness
+  using synthetic data only.
+
+Run the canary from a source checkout:
+
+```bash
+uv run --extra dev python scripts/local_memory_provider_canary.py --output /tmp/hermes-memory-canary.json
+```
+
+The report is evidence-owned by the source tree and contains only synthetic
+content, sanitized counts/scores, local fixture backup paths, and one rollout
+recommendation. It must not read production memories, call SaaS memory APIs,
+open listeners, or mutate live provider config.
