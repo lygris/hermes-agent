@@ -8643,35 +8643,41 @@ def dispatch_once(
             max_in_progress_by_profile=max_in_progress_by_profile,
             max_in_progress_pools=max_in_progress_pools,
         )
-    lock_anchor = db_path
-    if isinstance(max_in_progress_pools, dict) and max_in_progress_pools:
-        # Shared worker pools are global across boards. Serializing pool-cap
-        # dispatch ticks through one lock closes the race where two boards both
-        # observe available capacity and spawn into the same scarce resource.
-        lock_anchor = _global_pool_dispatch_lock_path()
+    def _run_under_board_lock() -> DispatchResult:
+        with _dispatch_tick_lock(db_path) as held:
+            if not held:
+                return DispatchResult(skipped_locked=True)
+            result = _dispatch_once_locked(
+                conn,
+                spawn_fn=spawn_fn,
+                ttl_seconds=ttl_seconds,
+                dry_run=dry_run,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                failure_limit=failure_limit,
+                stale_timeout_seconds=stale_timeout_seconds,
+                board=board,
+                default_assignee=default_assignee,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+                max_in_progress_by_profile=max_in_progress_by_profile,
+                max_in_progress_pools=max_in_progress_pools,
+            )
+            # Still under the dispatch lock: opportunistically truncate the WAL
+            # at a coarse interval so it cannot grow unbounded between restarts.
+            _maybe_checkpoint_wal(conn, db_path)
+            return result
 
-    with _dispatch_tick_lock(lock_anchor) as held:
-        if not held:
-            return DispatchResult(skipped_locked=True)
-        result = _dispatch_once_locked(
-            conn,
-            spawn_fn=spawn_fn,
-            ttl_seconds=ttl_seconds,
-            dry_run=dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=failure_limit,
-            stale_timeout_seconds=stale_timeout_seconds,
-            board=board,
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
-            max_in_progress_by_profile=max_in_progress_by_profile,
-            max_in_progress_pools=max_in_progress_pools,
-        )
-        # Still under the dispatch lock: opportunistically truncate the WAL
-        # at a coarse interval so it cannot grow unbounded between restarts.
-        _maybe_checkpoint_wal(conn, db_path)
-        return result
+    if isinstance(max_in_progress_pools, dict) and max_in_progress_pools:
+        # Shared worker pools are global across boards. Take the cross-board
+        # pool lock first so two pool-aware boards cannot race into the same
+        # scarce resource, then take the normal board lock so an older/empty
+        # config dispatcher on the same board cannot write concurrently.
+        with _dispatch_tick_lock(_global_pool_dispatch_lock_path()) as held:
+            if not held:
+                return DispatchResult(skipped_locked=True)
+            return _run_under_board_lock()
+
+    return _run_under_board_lock()
 
 
 def _dispatch_once_locked(
