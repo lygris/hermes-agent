@@ -290,6 +290,58 @@ class TestMemoryManager:
         assert external.prefetch_queries == ["query", "query 3"]
         assert external.name not in mgr._external_prefetch_threads
 
+    def test_auto_injection_provider_and_total_caps_are_hard_limits(self):
+        mgr = MemoryManager(
+            auto_injection_max_chars=120,
+            auto_injection_provider_max_chars=80,
+        )
+        p1 = FakeMemoryProvider("builtin")
+        p1._prefetch_result = "A" * 200
+        p2 = FakeMemoryProvider("external")
+        p2._prefetch_result = "B" * 200
+        mgr.add_provider(p1)
+        mgr.add_provider(p2)
+
+        result = mgr.prefetch_all("query")
+        reports = mgr.last_prefetch_reports()
+
+        assert len(result) <= 120
+        assert reports[0]["injected_chars"] <= 80
+        assert reports[1]["injected_chars"] <= 40
+        assert reports[0]["truncated"] is True
+        assert reports[1]["truncated"] is True
+        assert mgr.last_prefetch_totals()["injected_chars"] == len(result)
+        assert mgr.last_prefetch_totals()["injected_chars"] <= 120
+
+    def test_prefetch_dedupes_against_curated_references(self):
+        mgr = MemoryManager(auto_injection_max_chars=500, auto_injection_provider_max_chars=500)
+        p = FakeMemoryProvider("builtin")
+        duplicate = "User prefers concise status updates"
+        unique = "Project memory has provenance source file /tmp/example.md"
+        p._prefetch_result = duplicate + "\n" + unique
+        mgr.add_provider(p)
+
+        result = mgr.prefetch_all("query", dedupe_references=[duplicate])
+        reports = mgr.last_prefetch_reports()
+
+        assert duplicate not in result
+        assert unique in result
+        assert reports[0]["dedupe_dropped_lines"] == 1
+        assert reports[0]["provenance_score"] > 0
+
+    def test_timeout_is_reported_as_failure_open(self):
+        mgr = MemoryManager(external_prefetch_timeout=0.01)
+        external = BlockingPrefetchProvider("hy-memory")
+        mgr.add_provider(external)
+
+        result = mgr.prefetch_all("query")
+        report = mgr.last_prefetch_reports()[0]
+
+        assert result == ""
+        assert report["status"] == "timeout"
+        assert report["timeout_count"] == 1
+        assert report["failure_open"] is True
+        external.release.set()
 
 
 class TestPluginMemoryDiscovery:

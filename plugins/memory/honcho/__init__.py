@@ -871,7 +871,10 @@ class HonchoMemoryProvider(MemoryProvider):
         """Truncate text to fit within context_tokens budget if set."""
         if not self._config or not self._config.context_tokens:
             return text
-        budget_chars = self._config.context_tokens * 4  # conservative char estimate
+        budget_chars = min(
+            self._config.context_tokens * 4,
+            2000,
+        )  # conservative char estimate; global MemoryManager cap is final backstop
         if len(text) <= budget_chars:
             return text
         # Truncate at word boundary
