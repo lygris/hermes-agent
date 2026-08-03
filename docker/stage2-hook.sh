@@ -514,9 +514,12 @@ if [ ! -f "$HERMES_HOME/gateway_state.json" ] && \
     if refuse_symlinked_path "seed" "$HERMES_HOME/gateway_state.json"; then
         :
     else
-        printf '{"gateway_state":"running"}\n' > "$HERMES_HOME/gateway_state.json"
-        chown hermes:hermes "$HERMES_HOME/gateway_state.json" 2>/dev/null || true
-        chmod 644 "$HERMES_HOME/gateway_state.json"
+        tmp="$HERMES_HOME/.gateway_state.json.$$"
+        rm -f "$tmp" 2>/dev/null || true
+        printf '{"gateway_state":"running","desired_state":"running","source":"HERMES_GATEWAY_BOOTSTRAP_STATE"}\n' > "$tmp"
+        chown hermes:hermes "$tmp" 2>/dev/null || true
+        chmod 644 "$tmp"
+        mv -f "$tmp" "$HERMES_HOME/gateway_state.json"
     fi
 fi
 

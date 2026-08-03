@@ -24,7 +24,7 @@ import logging
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Any, Literal, Sequence
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +75,19 @@ _TRANSIENT_RUNNING_STATES = frozenset({"draining", "degraded"})
 _STALE_RUNTIME_FILES = ("gateway.pid", "processes.json")
 
 ReconcileActionLabel = Literal["started", "registered", "skipped"]
+
+
+class MalformedGatewayStateError(RuntimeError):
+    """Raised when a persisted gateway_state.json exists but is unreadable."""
+
+
+def _state_file(profile_dir: Path) -> Path:
+    return profile_dir / "gateway_state.json"
+
+
+def _utc_timestamp() -> int:
+    import time
+    return int(time.time())
 
 
 @dataclass(frozen=True)
@@ -144,17 +157,38 @@ def reconcile_profile_gateways(
 
     # Default profile — always register, even if nothing has ever
     # populated the root profile dir. The slot exists so
-    # ``hermes gateway start`` (no ``-p``) has somewhere to land;
-    # auto-up only when the prior state was "running" (same rule as
-    # named profiles). If the container was launched with the legacy
-    # `gateway run` command and no state exists yet, seed that intent
-    # as `running` so the s6 reconciler preserves the pre-s6 behavior.
+    # ``hermes gateway start`` (no ``-p``) has somewhere to land.
+    #
+    # Missing-state contract: if the root/default gateway is configured as
+    # the main messaging front door, synthesize and atomically persist a
+    # durable running intent. This is intentionally root-profile-only: named
+    # worker profile gateways remain down unless explicitly enabled.
+    #
+    # Legacy compatibility: if the container command is ``gateway run`` and no
+    # state exists yet, seed that intent as running so the s6 reconciler
+    # preserves the pre-s6 behavior.
     legacy_default_state = _maybe_migrate_legacy_gateway_run_state(
         hermes_home,
         container_argv=container_argv,
         dry_run=dry_run,
     )
     default_prior_state = legacy_default_state or _read_desired_state(hermes_home)
+    default_state_file = _state_file(hermes_home)
+    supervision_opted_out = _gateway_supervision_opted_out(container_argv)
+    if (
+        not supervision_opted_out
+        and default_prior_state is None
+        and not default_state_file.exists()
+        and not default_state_file.is_symlink()
+        and _default_gateway_is_configured(hermes_home)
+    ):
+        default_prior_state = "running"
+        if not dry_run:
+            _write_desired_state(
+                hermes_home,
+                "running",
+                source="configured-default-gateway",
+            )
     default_should_start = default_prior_state in _AUTOSTART_STATES
     if not dry_run:
         _cleanup_stale_runtime_files(hermes_home)
@@ -211,6 +245,14 @@ def reconcile_profile_gateways(
     return actions
 
 
+def _gateway_supervision_opted_out(container_argv: Sequence[str] | None) -> bool:
+    """Return True when the container command explicitly opts out of s6 supervision."""
+    if os.environ.get("HERMES_GATEWAY_NO_SUPERVISE", "").lower() in ("1", "true", "yes"):
+        return True
+    argv = tuple(container_argv) if container_argv is not None else _read_container_argv()
+    return "--no-supervise" in _strip_container_argv_prefix(argv)
+
+
 def _maybe_migrate_legacy_gateway_run_state(
     hermes_home: Path,
     *,
@@ -231,7 +273,7 @@ def _maybe_migrate_legacy_gateway_run_state(
     if state_file.exists():
         return None
 
-    if os.environ.get("HERMES_GATEWAY_NO_SUPERVISE", "").lower() in ("1", "true", "yes"):
+    if _gateway_supervision_opted_out(container_argv):
         return None
 
     argv = tuple(container_argv) if container_argv is not None else _read_container_argv()
@@ -239,13 +281,12 @@ def _maybe_migrate_legacy_gateway_run_state(
         return None
 
     if not dry_run:
-        import time
-        state_file.write_text(json.dumps({
-            "gateway_state": "running",
-            "desired_state": "running",
-            "timestamp": int(time.time()),
-            "migrated_from": "legacy-container-cmd",
-        }) + "\n", encoding="utf-8")
+        _write_desired_state(
+            hermes_home,
+            "running",
+            source="legacy-container-cmd",
+            migrated_from="legacy-container-cmd",
+        )
     return "running"
 
 
@@ -367,6 +408,34 @@ def _is_dashboard_container(argv: Sequence[str]) -> bool:
     return bool(args) and args[0] == "dashboard"
 
 
+def _default_gateway_is_configured(hermes_home: Path) -> bool:
+    """Return True when the root/default gateway has a configured platform.
+
+    This is a narrow boot-time desired-state signal for the one main gateway.
+    It deliberately loads only the root HERMES_HOME (not profiles/*) and asks
+    GatewayConfig which enabled platforms are actually configured after env,
+    config.yaml, managed-scope, and secret-source overlays are applied.
+    """
+    old_home = os.environ.get("HERMES_HOME")
+    try:
+        os.environ["HERMES_HOME"] = str(hermes_home)
+        try:
+            from hermes_cli.env_loader import load_hermes_dotenv
+            load_hermes_dotenv(hermes_home=hermes_home)
+        except Exception as exc:  # noqa: BLE001 - boot reconcile must log, not crash
+            log.warning("could not load Hermes env for default gateway detection: %s", exc)
+        from gateway.config import load_gateway_config
+        return bool(load_gateway_config().get_connected_platforms())
+    except Exception as exc:  # noqa: BLE001 - bad config should leave it down, not crash
+        log.warning("could not determine whether default gateway is configured: %s", exc)
+        return False
+    finally:
+        if old_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = old_home
+
+
 def _read_desired_state(profile_dir: Path) -> str | None:
     """Read the persisted gateway desired state for reconciliation.
 
@@ -384,26 +453,81 @@ def _read_desired_state(profile_dir: Path) -> str | None:
     operator's durable intent), so this normalisation only affects the
     legacy/transient fallback path.
 
-    Missing or unparseable files count as "no desired state" so we don't
-    bork the whole reconciliation on a corrupt file.
+    Missing files count as "no desired state". Existing but malformed files
+    are fatal: treating corruption as missing silently flips the default
+    gateway into a synthesized running state and hides the broken contract.
     """
-    state_file = profile_dir / "gateway_state.json"
+    state_file = _state_file(profile_dir)
+    if state_file.is_symlink():
+        log.warning(
+            "refusing to read gateway desired state through symlinked path %s; "
+            "treating as no desired state",
+            state_file,
+        )
+        return None
     if not state_file.exists():
         return None
     try:
         data = json.loads(state_file.read_text(encoding="utf-8"))
-        desired_state = data.get("desired_state")
-        if desired_state is not None:
-            return desired_state
-        gateway_state = data.get("gateway_state")
-        if gateway_state in _TRANSIENT_RUNNING_STATES:
-            return "running"
-        return gateway_state
-    except (OSError, json.JSONDecodeError):
-        log.warning(
-            "could not read %s; treating as no prior state", state_file,
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        log.error("malformed gateway desired state at %s: %s", state_file, exc)
+        raise MalformedGatewayStateError(
+            f"malformed gateway desired state at {state_file}: {exc}"
+        ) from exc
+    if not isinstance(data, dict):
+        msg = f"expected JSON object, got {type(data).__name__}"
+        log.error("malformed gateway desired state at %s: %s", state_file, msg)
+        raise MalformedGatewayStateError(
+            f"malformed gateway desired state at {state_file}: {msg}"
         )
-        return None
+    desired_state = data.get("desired_state")
+    if desired_state is not None:
+        return desired_state
+    gateway_state = data.get("gateway_state")
+    if gateway_state in _TRANSIENT_RUNNING_STATES:
+        return "running"
+    return gateway_state
+
+
+def _write_desired_state(
+    profile_dir: Path,
+    desired_state: str,
+    *,
+    source: str,
+    **extra: Any,
+) -> None:
+    """Atomically persist gateway desired state without clobbering runtime fields."""
+    from utils import atomic_json_write
+
+    state_file = _state_file(profile_dir)
+    if state_file.is_symlink():
+        msg = "refusing to write through symlinked gateway_state.json"
+        log.error("malformed gateway desired state at %s: %s", state_file, msg)
+        raise MalformedGatewayStateError(
+            f"malformed gateway desired state at {state_file}: {msg}"
+        )
+    data: dict[str, Any] = {}
+    if state_file.exists():
+        try:
+            loaded = json.loads(state_file.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            log.error("malformed gateway desired state at %s: %s", state_file, exc)
+            raise MalformedGatewayStateError(
+                f"malformed gateway desired state at {state_file}: {exc}"
+            ) from exc
+        if not isinstance(loaded, dict):
+            msg = f"expected JSON object, got {type(loaded).__name__}"
+            log.error("malformed gateway desired state at %s: %s", state_file, msg)
+            raise MalformedGatewayStateError(
+                f"malformed gateway desired state at {state_file}: {msg}"
+            )
+        data.update(loaded)
+    data["gateway_state"] = data.get("gateway_state") or desired_state
+    data["desired_state"] = desired_state
+    data["timestamp"] = _utc_timestamp()
+    data["source"] = source
+    data.update(extra)
+    atomic_json_write(state_file, data, indent=None, separators=(",", ":"), mode=0o644)
 
 
 def _cleanup_stale_runtime_files(profile_dir: Path) -> None:

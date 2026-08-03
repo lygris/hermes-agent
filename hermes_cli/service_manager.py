@@ -364,30 +364,15 @@ def _write_gateway_desired_state(name: str, desired_state: str) -> None:
     intent so container-boot reconciliation can restore the correct s6
     want-up/want-down state after pod recreation even if the previous runtime
     state was transient (draining, startup_failed, etc.). The write is
-    best-effort: a failed persistence attempt must not prevent immediate s6
-    lifecycle control.
+    intentionally strict and atomic: a malformed existing state file is a
+    visible operator problem, not something lifecycle commands silently erase.
     """
-    import json
-    import time
-
     profile_dir = _profile_dir_for_gateway_service(name)
-    state_file = profile_dir / "gateway_state.json"
-    try:
-        if not profile_dir.exists():
-            return
-        try:
-            data = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {}
-            if not isinstance(data, dict):
-                data = {}
-        except (OSError, json.JSONDecodeError):
-            data = {}
-        data["desired_state"] = desired_state
-        data["updated_at"] = int(time.time())
-        tmp = state_file.with_suffix(state_file.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, separators=(",", ":")) + "\n", encoding="utf-8")
-        tmp.replace(state_file)
-    except OSError:
+    if not profile_dir.exists():
         return
+    from hermes_cli.container_boot import _write_desired_state
+
+    _write_desired_state(profile_dir, desired_state, source="s6-lifecycle-command")
 
 
 # s6-overlay installs its binaries under /command/ and only adds that
