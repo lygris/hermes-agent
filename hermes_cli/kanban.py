@@ -2499,6 +2499,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress_per_profile = _coerce_positive_int(
             _kanban_cfg.get("max_in_progress_per_profile")
         )
+        max_in_progress_by_profile = _kanban_cfg.get("max_in_progress_by_profile")
+        max_in_progress_pools = _kanban_cfg.get("max_in_progress_pools")
         max_in_progress = _coerce_positive_int(_kanban_cfg.get("max_in_progress"))
         # CLI --max overrides config kanban.max_spawn when both are present;
         # CLI is the more explicit signal so it wins.
@@ -2509,6 +2511,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except Exception:
         default_assignee = None
         max_in_progress_per_profile = None
+        max_in_progress_by_profile = None
+        max_in_progress_pools = None
         max_in_progress = None
         max_spawn = getattr(args, "max", None)
     with kb.connect_closing() as conn:
@@ -2520,6 +2524,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
+            max_in_progress_pools=max_in_progress_pools,
         )
     if getattr(args, "json", False):
         print(json.dumps({
@@ -2539,6 +2545,17 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
             ],
+            "skipped_pool_capped": [
+                {
+                    "task_id": tid,
+                    "assignee": who,
+                    "pool": pool,
+                    "current": current,
+                    "cap": cap,
+                }
+                for (tid, who, pool, current, cap) in res.skipped_pool_capped
+            ],
+            "cap_config_warnings": res.cap_config_warnings,
             "auto_assigned_default": res.auto_assigned_default,
         }, indent=2))
         return 0
@@ -2572,6 +2589,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"Deferred ({who} at per-profile cap, {current} running): {tid}"
             )
+    if res.skipped_pool_capped:
+        for tid, who, pool, current, cap in res.skipped_pool_capped:
+            print(
+                f"Deferred ({who} in pool {pool!r} at cap {cap}, {current} running): {tid}"
+            )
+    if res.cap_config_warnings:
+        print("Cap config warnings:")
+        for warning in res.cap_config_warnings:
+            print(f"  - {warning}")
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
