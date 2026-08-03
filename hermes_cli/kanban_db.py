@@ -9136,6 +9136,166 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 
 
+def _worker_profile_preflight_error(profile_arg: str, hermes_home: str) -> Optional[str]:
+    """Return a metadata-only access error for a worker profile, if any.
+
+    Kanban workers boot through a profile-scoped ``HERMES_HOME`` and fail very
+    early when profile-owned material is unreadable or unwritable by the
+    dispatcher/runtime UID (the common Docker failure is a root-owned 0600
+    ``auth.json`` or root-owned log file created by ``docker exec``).  Check the
+    paths the worker must touch before spawning so the task records a clear
+    spawn failure instead of repeatedly launching doomed children.
+
+    This is deliberately a *preflight*, not a repair routine: it reports only
+    path metadata (uid/gid/mode), never reads credential contents, and leaves
+    live ownership changes to an explicit operator action.
+    """
+    profile_dir = Path(hermes_home)
+    findings: list[str] = []
+    max_findings = 20
+
+    def _effective_id(kind: str) -> Any:
+        primary = getattr(os, f"gete{kind}", None)
+        fallback = getattr(os, f"get{kind}", None)
+        for fn in (primary, fallback):
+            if fn is None:
+                continue
+            try:
+                return fn()
+            except OSError:
+                pass
+        return "unknown"
+
+    def _label(path: Path) -> str:
+        try:
+            return str(path.relative_to(profile_dir)) or "."
+        except ValueError:
+            return str(path)
+
+    def _meta(path: Path) -> str:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return "missing"
+        except PermissionError:
+            return "metadata=permission-denied"
+        except OSError as exc:
+            return f"metadata-error={type(exc).__name__}"
+        return f"uid={st.st_uid} gid={st.st_gid} mode=0o{st.st_mode & 0o777:o}"
+
+    def _add(path: Path, need: str, reason: str) -> None:
+        if len(findings) >= max_findings:
+            return
+        findings.append(
+            f"{_label(path)} needs {need} ({reason}; {_meta(path)})"
+        )
+
+    def _require_existing(path: Path, mask: int, need: str, reason: str) -> None:
+        if len(findings) >= max_findings:
+            return
+        try:
+            exists = path.exists()
+        except OSError:
+            _add(path, need, reason)
+            return
+        if not exists:
+            return
+        if not os.access(path, mask):
+            _add(path, need, reason)
+
+    # Profile root must be traversable and writable so first-run logs/session
+    # files can be materialized by the worker UID.
+    if not profile_dir.is_dir():
+        return (
+            f"kanban worker profile preflight failed for {profile_arg!r}: "
+            f"profile directory does not exist at {profile_dir}"
+        )
+    if not os.access(profile_dir, os.R_OK | os.W_OK | os.X_OK):
+        _add(profile_dir, "read/write/traverse", "profile root must be usable by worker")
+
+    # Top-level files read or mutated during worker startup/auth/session flows.
+    for rel in ("auth.json", ".env", "auth.lock"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "credential/auth state must remain refreshable by worker",
+        )
+    for rel in ("config.yaml", "SOUL.md"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK,
+            "read",
+            "profile startup reads this file",
+        )
+    for rel in (
+        "state.db", "state.db-shm", "state.db-wal",
+        "response_store.db", "response_store.db-shm", "response_store.db-wal",
+        "processes.json",
+    ):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "worker runtime state must be mutable by worker",
+        )
+
+    for rel in ("logs", "sessions", "home", "memories", "cron"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK | os.X_OK,
+            "read/write/traverse",
+            "worker writes runtime data here",
+        )
+    for rel in ("skills",):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.X_OK,
+            "read/traverse",
+            "worker loads profile skills here",
+        )
+    for rel in ("logs/agent.log", "logs/errors.log", "logs/gateway.log", "logs/gui.log"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "logging setup appends to this file",
+        )
+
+    # Skills are executable/profile material, not cache. Catch root-owned 0600
+    # skill files before a worker dies deep in prompt construction. Bound the
+    # report so a damaged profile cannot flood task history.
+    skills_dir = profile_dir / "skills"
+    if len(findings) < max_findings and skills_dir.is_dir() and os.access(skills_dir, os.R_OK | os.X_OK):
+        try:
+            for path in skills_dir.rglob("*"):
+                if len(findings) >= max_findings:
+                    break
+                try:
+                    is_dir = path.is_dir()
+                    is_file = path.is_file()
+                except OSError:
+                    _add(path, "metadata access", "profile skill path cannot be inspected")
+                    continue
+                if is_dir and not os.access(path, os.R_OK | os.X_OK):
+                    _add(path, "read/traverse", "profile skill directory must be traversable")
+                elif is_file and not os.access(path, os.R_OK):
+                    _add(path, "read", "profile skill file must be readable")
+        except OSError as exc:
+            _add(skills_dir, "recursive scan", f"profile skills scan failed: {type(exc).__name__}")
+
+    if not findings:
+        return None
+    suffix = "" if len(findings) < max_findings else "; additional paths omitted"
+    return (
+        f"kanban worker profile preflight failed for {profile_arg!r} at {profile_dir}: "
+        f"{len(findings)} inaccessible critical path(s) for uid={_effective_id('uid')} "
+        f"gid={_effective_id('gid')}. Refusing to spawn a worker that would fail after "
+        f"claim. Repair only the listed Hermes-owned profile paths; do not broad-chown "
+        f"unclassified caches. Details: " + "; ".join(findings) + suffix
+    )
+
+
 _retagged_workspace_roots: set[str] = set()
 
 
@@ -9215,6 +9375,12 @@ def _default_spawn(
         # This only happens in test fixtures where the isolated
         # HERMES_HOME never had profiles created.
         pass
+    profile_preflight = _worker_profile_preflight_error(
+        profile_arg,
+        env.get("HERMES_HOME") or "",
+    )
+    if profile_preflight is not None:
+        raise RuntimeError(profile_preflight)
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
