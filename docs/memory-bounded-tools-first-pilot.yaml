@@ -1,0 +1,135 @@
+# Disabled synthetic memory-layer pilot profile.
+#
+# This recipe is intentionally non-production: it uses no production memories,
+# does not change memory.provider, and keeps all provider auto-prefetch bounded
+# or disabled. Copy into a temporary HERMES_HOME/config.yaml for benchmarks.
+
+pilot:
+  enabled: false
+  dataset: synthetic-only
+  acceptance:
+    p95_auto_injection_chars_lte: 3000
+    provider_contribution_chars_lte: 2000
+    p95_added_auto_latency_ms_lte: 500
+    no_dialectic_30s_in_auto_path: true
+    require_provenance_score: true
+    require_stale_conflict_score: true
+
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  # Keep current provider unchanged in production. In the synthetic profile,
+  # set one candidate at a time or leave blank for built-in only.
+  provider: ""
+  auto_injection_max_chars: 3000
+  auto_injection_provider_max_chars: 2000
+  auto_injection_prefetch_timeout_seconds: 0.5
+
+shared_memory:
+  # Agent-Wiki/BM25 candidate. Use a synthetic wiki clone, not production wiki.
+  enabled: false
+  auto_recall: false
+  max_chars: 1200
+  limit: 3
+  path: /tmp/hermes-memory-pilot/wiki
+
+candidates:
+  honcho_hybrid_current:
+    memory_provider: honcho
+    honcho_json:
+      recallMode: hybrid
+      contextTokens: 500
+      dialecticCadence: 999999
+      firstTurnDialecticWait: 0
+    expected_auto_path: bounded_context_no_30s_dialectic
+  honcho_tools_only:
+    memory_provider: honcho
+    honcho_json:
+      recallMode: tools
+      initOnSessionStart: false
+    expected_auto_path: none_tools_only
+  bounded_honcho_context:
+    memory_provider: honcho
+    honcho_json:
+      recallMode: context
+      contextTokens: 500
+      dialecticCadence: 999999
+      firstTurnDialecticWait: 0
+    expected_auto_path: context_under_2000_chars
+  holographic_sqlite_fts5:
+    memory_provider: holographic
+    synthetic_store: /tmp/hermes-memory-pilot/holographic.sqlite
+    expected_auto_path: sqlite_fts5_under_2000_chars
+  agent_wiki_bm25:
+    memory_provider: ""
+    shared_memory:
+      enabled: true
+      auto_recall: true
+      path: /tmp/hermes-memory-pilot/wiki
+    expected_auto_path: wiki_snippets_under_1200_chars
+  hindsight_fixture:
+    memory_provider: hindsight
+    optional: true
+    config:
+      memory_mode: tools
+      auto_recall: false
+      backend: local_embedded
+      bank_id: synthetic-fixture
+    expected_auto_path: none_tools_only
+  mem0_oss_tools_first:
+    memory_provider: mem0
+    optional: true
+    mem0_json:
+      mode: oss
+      user_id: synthetic-user
+      agent_id: hermes-synthetic
+      oss:
+        llm:
+          provider: ollama
+          config:
+            model: qwen3:latest
+            ollama_base_url: http://127.0.0.1:11434
+        embedder:
+          provider: ollama
+          config:
+            model: dengcao/Qwen3-Embedding-0.6B:Q8_0
+            ollama_base_url: http://127.0.0.1:11434
+            embedding_dims: 1024
+        vector_store:
+          provider: qdrant
+          config:
+            path: /tmp/hermes-memory-pilot/qdrant
+            collection_name: mem0_synthetic
+    expected_auto_path: bounded_or_disabled_prefetch_under_2000_chars
+    notes:
+      - Do not use Mem0 managed-platform benchmark claims as OSS evidence.
+      - Also test pgvector in a separate synthetic run if local Postgres is available.
+
+cross_client_facade:
+  enabled: false
+  shape: mcp-or-http
+  tools:
+    - memory_search(namespace, actor, query, limit, max_chars)
+    - memory_add(namespace, actor, content, provenance, retention)
+    - memory_update(namespace, actor, memory_id, content, provenance)
+    - memory_delete(namespace, actor, memory_id)
+    - memory_export(namespace, actor)
+  requirements:
+    - namespace_and_actor_separation
+    - provenance_required_for_imports
+    - retention_and_delete_semantics
+    - export_backup_roundtrip
+    - bounded_results_by_default
+    - no_modification_of_codex_generated_dot_codex_memories
+    - dedupe_against_codex_local_memory_agent_wiki_and_provider_recall
+
+measurement_fields:
+  - per_turn_injected_chars
+  - estimated_tokens
+  - provider_prefetch_latency_ms
+  - provider_api_call_count
+  - provider_timeout_count
+  - dedupe_dropped_chars
+  - provenance_score
+  - stale_conflict_score
+  - failure_open_status
