@@ -59,7 +59,7 @@ Precedence, highest to lowest:
 3. `kanban.max_in_progress_per_profile`
 4. `kanban.max_in_progress` / `kanban.max_spawn`
 
-Tasks deferred by a profile or pool cap stay `ready` and are retried on later dispatcher ticks. Reclaimed, crashed, timed-out, and completed workers do not continue consuming pool capacity because the dispatcher performs reclaim/crash/runtime cleanup before computing running counts.
+Tasks deferred by a profile or pool cap stay `ready` and are retried on later dispatcher ticks. Pool caps count running workers across all non-archived boards and use a shared dispatch lock so two boards cannot race into the same pool. Reclaimed, crashed, timed-out, and completed workers on the active board do not continue consuming pool capacity because the dispatcher performs reclaim/crash/runtime cleanup before computing running counts. The board-wide `max_in_progress` guard applies to both normal ready work and review-only queues.
 
 Unknown profiles, invalid cap values, and duplicate pool membership are ignored with diagnostics rather than blocking unrelated work.
 

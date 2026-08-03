@@ -232,10 +232,10 @@ kanban:
 
 The dispatcher supports four compatible cap layers. More specific caps win:
 
-1. `kanban.max_in_progress_pools` — aggregate cap across a named pool of profiles that share a scarce backend.
+1. `kanban.max_in_progress_pools` — aggregate cap across a named pool of profiles that share a scarce backend, counted across all non-archived boards.
 2. `kanban.max_in_progress_by_profile` — per-profile mapping.
 3. `kanban.max_in_progress_per_profile` — legacy scalar fallback for every profile.
-4. `kanban.max_in_progress` / `kanban.max_spawn` — board-wide/global caps.
+4. `kanban.max_in_progress` / `kanban.max_spawn` — board-wide caps for normal ready and review dispatch.
 
 Example policy for a deployment where all local profiles share one GPU endpoint, while `copilot-work` may run up to three concurrent workers:
 
@@ -261,7 +261,7 @@ kanban:
       max_in_progress: 3
 ```
 
-Unknown profiles, invalid cap values, and duplicate pool membership are ignored with dispatcher diagnostics instead of blocking unrelated work. A task deferred by a profile or pool cap stays `ready` and is retried on the next dispatcher tick; completed, crashed, timed-out, and reclaimed tasks no longer consume cap capacity because the dispatcher reclaims them before computing running counts.
+Unknown profiles, invalid cap values, and duplicate pool membership are ignored with dispatcher diagnostics instead of blocking unrelated work. A task deferred by a profile or pool cap stays `ready` and is retried on the next dispatcher tick. Pool counts include running workers on every non-archived board and pool-cap dispatch ticks share a global lock so two boards cannot race into the same scarce backend. Completed, crashed, timed-out, and reclaimed tasks on the active board no longer consume cap capacity because the dispatcher reclaims them before computing running counts.
 
 Related delegated-child fan-out is controlled separately by each profile's existing `delegation.max_concurrent_children`. For the one-local-GPU policy, set the local profiles to `delegation.max_concurrent_children: 1`; `copilot-work` can keep a bounded higher value.
 

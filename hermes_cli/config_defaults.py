@@ -2231,8 +2231,8 @@ DEFAULT_CONFIG = {
         # blocking the dispatcher.
         "max_in_progress_by_profile": {},
         # Shared resource-pool caps. Use when multiple profiles share one
-        # scarce backend (for example local-work + local-research both using a
-        # single local GPU endpoint). Shape:
+        # scarce backend across boards (for example local-work + local-research
+        # both using a single local GPU endpoint). Shape:
         #   max_in_progress_pools:
         #     local-gpu:
         #       profiles: [local-work, local-research]

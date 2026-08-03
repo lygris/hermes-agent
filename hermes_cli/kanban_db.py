@@ -8501,6 +8501,95 @@ def _normalize_dispatch_caps(
     return profile_caps, pool_caps, warnings
 
 
+def _global_pool_dispatch_lock_path() -> Path:
+    """Return the cross-board lock anchor for shared worker-pool caps.
+
+    Board-local dispatch locks prevent two dispatchers from racing on the same
+    SQLite DB. Shared pools are explicitly cross-board resources, so a board
+    lock alone is not enough: two boards could both observe the same pool as
+    empty and spawn into it concurrently. When pool caps are configured, the
+    dispatcher serializes ticks through this shared lock before doing the
+    normal count/claim work.
+    """
+    return kanban_home() / "kanban" / "global-worker-pools"
+
+
+def _running_assignee_counts_for_board(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return running-task counts by assignee for one already-open board DB."""
+    counts: dict[str, int] = {}
+    for row in conn.execute(
+        "SELECT assignee, COUNT(*) AS n FROM tasks "
+        "WHERE status = 'running' AND assignee IS NOT NULL "
+        "GROUP BY assignee"
+    ):
+        counts[str(row["assignee"])] = int(row["n"])
+    return counts
+
+
+def _running_assignee_counts_across_boards(
+    conn: sqlite3.Connection,
+    *,
+    current_board: Optional[str],
+) -> tuple[dict[str, int], list[str]]:
+    """Return running-task counts by assignee across every active board.
+
+    Pool caps model shared resources such as a single local GPU endpoint. Those
+    resources are shared by profiles, not by board, so the count must include
+    running workers from other boards too. The current board uses the caller's
+    existing connection so any just-reclaimed/just-timed-out state in this tick
+    is reflected without opening a second connection to the same DB.
+    """
+    warnings: list[str] = []
+    counts: dict[str, int] = {}
+    try:
+        current = _normalize_board_slug(current_board) or get_current_board()
+    except Exception:
+        current = DEFAULT_BOARD
+
+    slugs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_slug(value: Optional[str]) -> None:
+        try:
+            slug = _normalize_board_slug(value) or DEFAULT_BOARD
+        except Exception:
+            return
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+
+    _add_slug(current)
+    try:
+        for meta in list_boards(include_archived=False):
+            _add_slug(meta.get("slug") if isinstance(meta, dict) else None)
+    except Exception as exc:
+        warnings.append(
+            f"failed to enumerate kanban boards for shared pool counts: {exc}"
+        )
+
+    def _merge(board_counts: Mapping[str, int]) -> None:
+        for assignee, n in board_counts.items():
+            counts[assignee] = counts.get(assignee, 0) + int(n)
+
+    for slug in slugs:
+        if slug == current:
+            try:
+                _merge(_running_assignee_counts_for_board(conn))
+            except sqlite3.Error as exc:
+                warnings.append(
+                    f"failed to count running workers on kanban board {slug!r}: {exc}"
+                )
+            continue
+        try:
+            with connect_closing(board=slug) as other_conn:
+                _merge(_running_assignee_counts_for_board(other_conn))
+        except Exception as exc:
+            warnings.append(
+                f"failed to count running workers on kanban board {slug!r}: {exc}"
+            )
+    return counts, warnings
+
+
 
 def dispatch_once(
     conn: sqlite3.Connection,
@@ -8554,7 +8643,14 @@ def dispatch_once(
             max_in_progress_by_profile=max_in_progress_by_profile,
             max_in_progress_pools=max_in_progress_pools,
         )
-    with _dispatch_tick_lock(db_path) as held:
+    lock_anchor = db_path
+    if isinstance(max_in_progress_pools, dict) and max_in_progress_pools:
+        # Shared worker pools are global across boards. Serializing pool-cap
+        # dispatch ticks through one lock closes the race where two boards both
+        # observe available capacity and spawn into the same scarce resource.
+        lock_anchor = _global_pool_dispatch_lock_path()
+
+    with _dispatch_tick_lock(lock_anchor) as held:
         if not held:
             return DispatchResult(skipped_locked=True)
         result = _dispatch_once_locked(
@@ -8671,11 +8767,16 @@ def _dispatch_once_locked(
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
-    # Honour kanban.max_in_progress: if the board already has enough running
-    # tasks, skip spawning this tick so slow workers (local LLMs,
-    # resource-constrained hosts) can finish what they have before more tasks
-    # pile up and time out.
-    if max_in_progress is not None and ready_rows:
+    review_rows = conn.execute(
+        "SELECT id, assignee FROM tasks "
+        "WHERE status = 'review' AND claim_lock IS NULL "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    # Honour kanban.max_in_progress for both ready and review queues: if the
+    # board already has enough running tasks, skip spawning this tick so slow
+    # workers (local LLMs, resource-constrained hosts) can finish what they have
+    # before more tasks pile up and time out.
+    if max_in_progress is not None and (ready_rows or review_rows):
         in_progress = conn.execute(
             "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
         ).fetchone()[0]
@@ -8702,26 +8803,21 @@ def _dispatch_once_locked(
     result.cap_config_warnings.extend(_cap_warnings)
     _per_profile_running: dict[str, int] = {}
     if _legacy_per_profile_cap is not None or _per_profile_caps:
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            _per_profile_running[prow["assignee"]] = int(prow["n"])
+        _per_profile_running = _running_assignee_counts_for_board(conn)
     _pool_running: dict[str, int] = {}
     if _pool_caps:
         _pool_names = sorted({pool_name for pool_name, _ in _pool_caps.values()})
         _pool_running = {pool_name: 0 for pool_name in _pool_names}
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            pool_entry = _pool_caps.get(prow["assignee"])
+        all_running, count_warnings = _running_assignee_counts_across_boards(
+            conn, current_board=board,
+        )
+        result.cap_config_warnings.extend(count_warnings)
+        for assignee, count in all_running.items():
+            pool_entry = _pool_caps.get(assignee)
             if pool_entry is None:
                 continue
             pool_name, _cap = pool_entry
-            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + int(prow["n"])
+            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + int(count)
     # Normalize default_assignee once: empty/whitespace string → None so the
     # rest of the loop can use ``if default_assignee:`` as a single check.
     # We also resolve profile_exists once here for the same reason.
@@ -8740,6 +8836,11 @@ def _dispatch_once_locked(
             _default_assignee_resolved = True
     def _profile_cap_for(assignee: Optional[str]) -> Optional[int]:
         if not assignee:
+            return None
+        # Pool membership is the most-specific cap. Do not let a lower scalar or
+        # per-profile mapping reduce a profile inside a shared pool; the pool's
+        # aggregate cap is the effective limit for that resource.
+        if assignee in _pool_caps:
             return None
         return _per_profile_caps.get(assignee, _legacy_per_profile_cap)
 
@@ -8953,11 +9054,6 @@ def _dispatch_once_locked(
     # Same concurrency model as ready dispatch: review spawns count
     # against max_spawn alongside ready tasks, so the total number of
     # running workers stays bounded.
-    review_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
-        "WHERE status = 'review' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
     for row in review_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break

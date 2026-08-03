@@ -157,6 +157,81 @@ def test_pool_cap_enforces_shared_local_gpu_capacity(isolated_kanban_home_with_p
 
 
 
+def test_pool_cap_counts_running_workers_across_boards(isolated_kanban_home_with_profiles):
+    """A shared pool is global across Kanban boards, not board-local."""
+    kb = isolated_kanban_home_with_profiles
+    kb.create_board(slug="default", name="Default")
+    kb.create_board(slug="second", name="Second")
+
+    with kb.connect_closing(board="default") as conn:
+        running = kb.create_task(conn, title="already running", assignee="alpha")
+        assert kb.claim_task(conn, running) is not None
+
+    with kb.connect_closing(board="second") as conn:
+        waiting = kb.create_task(conn, title="needs shared gpu", assignee="beta")
+        res = kb.dispatch_once(
+            conn,
+            board="second",
+            spawn_fn=_fake_spawn,
+            dry_run=True,
+            max_in_progress_pools={
+                "local-gpu": {"profiles": ["alpha", "beta"], "max_in_progress": 1},
+            },
+        )
+
+    assert res.spawned == []
+    assert res.skipped_pool_capped == [(waiting, "beta", "local-gpu", 1, 1)]
+
+
+
+def test_pool_cap_precedence_overrides_lower_profile_caps(isolated_kanban_home_with_profiles):
+    """Pool membership is the effective cap even when profile caps are lower."""
+    kb = isolated_kanban_home_with_profiles
+    with kb.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        ids = [kb.create_task(conn, title=f"a{i}", assignee="alpha") for i in range(3)]
+
+    with kb.connect_closing() as conn:
+        res = kb.dispatch_once(
+            conn,
+            spawn_fn=_fake_spawn,
+            dry_run=True,
+            max_in_progress_per_profile=1,
+            max_in_progress_by_profile={"alpha": 1},
+            max_in_progress_pools={
+                "local-gpu": {"profiles": ["alpha"], "max_in_progress": 2},
+            },
+        )
+
+    assert [task_id for task_id, who, _ in res.spawned if who == "alpha"] == ids[:2]
+    assert res.skipped_per_profile_capped == []
+    assert res.skipped_pool_capped == [(ids[2], "alpha", "local-gpu", 2, 2)]
+
+
+
+def test_review_only_queue_respects_global_in_progress_cap(isolated_kanban_home_with_profiles):
+    """Review-column dispatch must not bypass kanban.max_in_progress."""
+    kb = isolated_kanban_home_with_profiles
+    with kb.connect_closing() as conn:
+        kb.create_board(slug="default", name="Test")
+        running = kb.create_task(conn, title="running", assignee="alpha")
+        review = kb.create_task(conn, title="review", assignee="beta")
+        assert kb.claim_task(conn, running) is not None
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (review,))
+
+    with kb.connect_closing() as conn:
+        res = kb.dispatch_once(
+            conn,
+            spawn_fn=_fake_spawn,
+            dry_run=True,
+            max_in_progress=1,
+        )
+
+    assert res.spawned == []
+
+
+
 def test_reclaimed_running_task_does_not_consume_pool_capacity(isolated_kanban_home_with_profiles):
     """Expired claims are reclaimed before pool counts are computed."""
     import time
