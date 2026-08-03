@@ -153,12 +153,12 @@ def test_pool_dispatch_still_blocks_same_board_empty_config_dispatcher(conn, mon
 
     with kb.connect_closing(board=board) as verify_conn:
         rows = verify_conn.execute(
-            "SELECT id, status, worker_pid FROM tasks WHERE id IN (?, ?) ORDER BY id",
+            "SELECT id, status, worker_pid FROM tasks WHERE id IN (?, ?)",
             (t1, t2),
         ).fetchall()
-    assert [(row["id"], row["status"], row["worker_pid"]) for row in rows] == [
-        (t1, "running", 111111),
-        (t2, "ready", None),
-    ]
+    assert {row["id"]: (row["status"], row["worker_pid"]) for row in rows} == {
+        t1: ("running", 111111),
+        t2: ("ready", None),
+    }
 
 
