@@ -114,6 +114,9 @@ def compute_session_context_breakdown(
 
     conversation_tokens = estimate_messages_tokens_rough(messages or [])
 
+    auto_memory = getattr(agent, "_last_memory_auto_injection", {}) or {}
+    auto_memory_tokens = int(auto_memory.get("estimated_tokens") or 0)
+
     categories = [
         ("system_prompt", "System prompt", _chars_to_tokens(system_prompt_text)),
         ("tool_definitions", "Tool definitions", _json_tokens(builtin_tools)),
@@ -121,7 +124,7 @@ def compute_session_context_breakdown(
         ("skills", "Skills", _chars_to_tokens(skills_index)),
         ("mcp", "MCP", _json_tokens(mcp_tools)),
         ("subagent_definitions", "Subagent definitions", _json_tokens(subagent_tools)),
-        ("memory", "Memory", _chars_to_tokens(memory_text)),
+        ("memory", "Memory", _chars_to_tokens(memory_text) + auto_memory_tokens),
         ("conversation", "Conversation", conversation_tokens),
     ]
 
@@ -152,6 +155,7 @@ def compute_session_context_breakdown(
         "context_percent": context_percent,
         "context_used": context_used,
         "estimated_total": estimated_total,
+        "memory_auto_injection": auto_memory,
         "model": getattr(agent, "model", "") or "",
     }
 
@@ -281,6 +285,17 @@ def render_context_category_lines(payload: Dict[str, Any]) -> List[str]:
         free = max(0, context_max - estimated_total)
         pct = free / context_max * 100
         lines.append(f"{_FREE_GLYPH} {'Free space':<{width}} {free:>9,} tokens {pct:>5.1f}%")
+    auto_memory = payload.get("memory_auto_injection") or {}
+    if auto_memory:
+        chars = int(auto_memory.get("injected_chars") or 0)
+        cap = int(auto_memory.get("total_max_chars") or 0)
+        providers = auto_memory.get("provider_reports") or []
+        timeouts = sum(int(p.get("timeout_count") or 0) for p in providers if isinstance(p, dict))
+        calls = sum(int(p.get("api_call_count") or 0) for p in providers if isinstance(p, dict))
+        lines.append(
+            f"  auto memory injected: {chars:,}/{cap:,} chars, "
+            f"{calls} provider call(s), {timeouts} timeout(s)"
+        )
     return lines
 
 

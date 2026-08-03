@@ -1591,6 +1591,11 @@ DEFAULT_CONFIG = {
         # "hindsight", "holographic", "retaindb", "byterover".
         # Only ONE external provider is allowed at a time.
         "provider": "",
+        # Hard bounds for automatic external-provider memory context injected
+        # into the current user message. Explicit memory tools are unaffected.
+        "auto_injection_max_chars": 3000,
+        "auto_injection_provider_max_chars": 2000,
+        "auto_injection_prefetch_timeout_seconds": 0.5,
     },
 
     # Subagent delegation — override the provider:model used by delegate_task
