@@ -2260,6 +2260,18 @@ DEFAULT_CONFIG = {
         # worker process (if still running host-locally) is terminated
         # before the reclaim.  0 disables stale detection entirely.
         "dispatch_stale_timeout_seconds": 14400,
+        # Disabled by default. When enabled, each dispatcher tick runs a narrow
+        # source-owned recovery controller before spawning workers. It may only
+        # reclaim/retry/promote existing queue state, apply bounded retry
+        # backoff, materialize one explicitly-declared independent reviewer for
+        # an exact open GitHub PR, or terminalize source-only cards after exact
+        # merged/closed GitHub readback. It never merges, deploys, restarts,
+        # mutates credentials/permissions, deletes data, or infers authority
+        # from free-form labels/comments/prose.
+        "recovery_enabled": False,
+        "recovery_retry_backoff_base_seconds": 60,
+        "recovery_retry_backoff_max_seconds": 900,
+        "recovery_reconcile_limit": 100,
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.
