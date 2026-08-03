@@ -1109,11 +1109,9 @@ class GatewayKanbanWatchersMixin:
                 default_assignee,
             )
 
-        # Read kanban.max_in_progress_per_profile — per-profile concurrency
-        # cap (#21582). When set, no single profile gets more than N
-        # workers running at once, even if the global max_in_progress
-        # would allow it. Prevents one profile's local model / API quota
-        # / browser pool from being overwhelmed by a fan-out.
+        # Read kanban.max_in_progress_per_profile — legacy scalar fallback.
+        # More specific mapping/pool config is validated in kanban_db on each
+        # tick so warnings stay identical between CLI and gateway dispatch.
         raw_per_profile = kanban_cfg.get("max_in_progress_per_profile", None)
         max_in_progress_per_profile = None
         if raw_per_profile is not None:
@@ -1137,6 +1135,8 @@ class GatewayKanbanWatchersMixin:
                         "kanban dispatcher: max_in_progress_per_profile=%d",
                         max_in_progress_per_profile,
                     )
+        max_in_progress_by_profile = kanban_cfg.get("max_in_progress_by_profile")
+        max_in_progress_pools = kanban_cfg.get("max_in_progress_pools")
 
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify
@@ -1231,6 +1231,8 @@ class GatewayKanbanWatchersMixin:
                     stale_timeout_seconds=stale_timeout_seconds,
                     default_assignee=default_assignee,
                     max_in_progress_per_profile=max_in_progress_per_profile,
+                    max_in_progress_by_profile=max_in_progress_by_profile,
+                    max_in_progress_pools=max_in_progress_pools,
                 )
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
