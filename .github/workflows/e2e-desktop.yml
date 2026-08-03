@@ -59,6 +59,9 @@ jobs:
           # incident). Pinned, the binary downloads directly; no manifest hop.
           version: "0.9.28"
           enable-cache: true
+          # setup-uv v9 changed prune-cache's default from true to false; keep
+          # the previous cache-size behavior for the self-hosted runner cache.
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock

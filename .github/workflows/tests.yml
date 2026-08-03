@@ -85,6 +85,9 @@ jobs:
           # time, but resolves from the warm cache instead of re-downloading
           # and re-building wheels.
           enable-cache: true
+          # setup-uv v9 changed prune-cache's default from true to false; keep
+          # the previous cache-size behavior for the self-hosted runner cache.
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
@@ -213,6 +216,9 @@ jobs:
           # time, but resolves from the warm cache instead of re-downloading
           # and re-building wheels.
           enable-cache: true
+          # setup-uv v9 changed prune-cache's default from true to false; keep
+          # the previous cache-size behavior for the self-hosted runner cache.
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
