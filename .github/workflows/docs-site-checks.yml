@@ -8,20 +8,16 @@ permissions:
 
 jobs:
   docs-site-checks:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 26
+          node-version: 22
           cache: npm
           cache-dependency-path: website/package-lock.json
-
-      - name: grab npm 12
-        run: |
-          npm i -g npm@12
 
       - name: Install website dependencies
         uses: ./.github/actions/retry
@@ -49,5 +45,9 @@ jobs:
         working-directory: website
 
       - name: Build Docusaurus
-        run: npm run build
         working-directory: website
+        env:
+          NODE_OPTIONS: --max-old-space-size=2048
+        run: |
+          npm --ignore-scripts run build -- --locale en
+          npm --ignore-scripts run build -- --locale zh-Hans

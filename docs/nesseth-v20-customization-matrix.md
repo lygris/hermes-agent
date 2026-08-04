@@ -31,6 +31,7 @@ Open PR inventory captured in: `../receipts/fetch_receipt.json` and `../receipts
 | Git LFS runtime image support. | Open PR #15 `bec9a9bd`. | HELD | Not absorbed; Dockerfile is unchanged by this overlay. Image/runtime mutation remains outside this card unless CI builds this exact source. |
 | Label-rerun without `gh`. | Open PR #8 `00577601`. | HELD | Not absorbed; CI workflow/helper code unchanged by this overlay. |
 | Dependabot Actions bumps PRs #3, #4, #5, #6, #7. | Open PR inventory. | HELD | Not absorbed. Workflow dependency bump PRs remain independent. |
+| Nesseth fork CI adapters: self-hosted runner placement, local OSV scanner wrapper that does not require GitHub Code Security SARIF upload, existing review-label implementation, and contributor mapping files. | CI run for PR #20 initially failed on upstream public-repo OSV SARIF upload (`Code Security must be enabled`), contributor mappings, and CI-sensitive review label noise caused by upstream workflow diff. Fork main already had private-repo CI adaptations. | RETAINED | `.github/` and `scripts/ci/` are retained from fork `main` as Nesseth environment overlay; contributor mapping files are added for the clean upstream-tag history and local Kanban author. This avoids mutating repository rules or applying labels while preserving source/runtime overlay minimality. |
 | Bounded auto-injected provider/Honcho memory context. | Fork commit `9e07260e2` and `46caa698b`; upstream v0.20 evidence in `memory_disposition_evidence.txt` shows `agent/context_engine.py` has `MEMORY_CONTEXT_MAX_CHARS=6000`, truncation marker, Honcho `context_tokens`, and memory-provider tools. | UPSTREAM | Old fork patch omitted. Upstream v0.20 already bounds/sanitizes provider memory context through the context engine and Honcho provider. No fork observability module added. |
 | Shared Agent-Wiki/team memory and sanitization. | Agent-Wiki page `projects/hermes-shared-memory-layer.md`; upstream evidence in `redaction_bounded_evidence.txt` shows memory fences and streaming scrubber; `agent-wiki-context` says worker profiles should read but not promote. | UPSTREAM / HELD | Upstream v0.20 memory-provider plugin architecture, memory-context fence sanitizer, and redaction are retained. No old `team_wiki` core tool is reintroduced; Agent-Wiki remains an external/private context source, not a core overlay. |
 | Bounded output, credential/log redaction, and memory-context leak scrubbers. | Upstream evidence `redaction_bounded_evidence.txt`: `agent/bounded_response.py`, `agent/redact.py`, compaction redaction, streaming context scrubber tests. | UPSTREAM | Old local scrubber patches omitted; upstream v0.20 has broader, current coverage. Overlay does not weaken these paths. |
@@ -56,6 +57,8 @@ Expected source overlay files after the matrix is staged:
 - `toolsets.py`
 - `docs/nesseth-v20-customization-matrix.md`
 - focused Kanban regression tests under `tests/hermes_cli/`
+- `.github/` and `scripts/ci/` retained from fork main for Nesseth CI/security environment
+- contributor mapping files for upstream-tag/local Kanban commit authors
 
 ## Safety attestation
 

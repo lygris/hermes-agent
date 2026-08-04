@@ -17,8 +17,8 @@ concurrency:
 jobs:
   e2e:
     name: Playwright E2E (Linux)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
+    timeout-minutes: 45
     outputs:
       review_status: ${{ steps.review-status.outputs.review_status }}
     steps:
@@ -32,6 +32,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
+            make g++ python3 \
             xvfb \
             libgtk-3-0 libnotify4 libnss3 libxss1 libxtst6 \
             xdg-utils libatspi2.0-0 libdrm2 libgbm1 libasound2t64
@@ -39,13 +40,8 @@ jobs:
       # ── Node ───────────────────────────────────────────────────────────
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 26
+          node-version: 22
           cache: npm
-
-      - name: grab npm 12
-        run: |
-          npm i -g npm@12
-
       # Full npm ci (not --ignore-scripts): electron's postinstall
       # downloads the binary we launch, and node-pty's native build is
       # needed for the terminal pane.
@@ -61,17 +57,13 @@ jobs:
           # fetching a manifest from raw.githubusercontent.com on EVERY job —
           # a transient fetch failure fails the whole job (2026-07-28 slice-5
           # incident). Pinned, the binary downloads directly; no manifest hop.
-          version: '0.9.28'
+          version: "0.9.28"
           enable-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
-
       - name: Set up Python 3.11
-        uses: ./.github/actions/retry
-        with:
-          command: uv python install 3.11
-
+        run: uv python install 3.11
       - name: Install Python dependencies
         uses: ./.github/actions/retry
         with:
@@ -115,11 +107,15 @@ jobs:
               npx playwright test --reporter=list
           fi
         env:
-          CI: 'true'
+          CI: "true"
           # Ensure no real API keys leak into the test env.
-          OPENROUTER_API_KEY: ''
-          OPENAI_API_KEY: ''
-          NOUS_API_KEY: ''
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+          # Electron renderer workers are memory-heavy on the shared self-hosted
+          # runner. Keep this serialized so host pressure cannot leave both
+          # renderer windows blank or trigger the kernel OOM killer.
+          PLAYWRIGHT_WORKERS: "1"
 
       # ── Save updated baselines to cache (main only) ───────────────────
       - name: Save updated baselines to cache
