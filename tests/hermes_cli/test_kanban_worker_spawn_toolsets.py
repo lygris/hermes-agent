@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import os
 import subprocess
+from pathlib import Path
+
+import pytest
 
 
 def _make_task(kb, *, assignee: str):
@@ -281,3 +285,109 @@ platform_toolsets:
         assert get_fallback_chain(load_config()) == []
     finally:
         reset_hermes_home_override(token)
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses POSIX file permission checks",
+)
+def test_worker_profile_preflight_reports_unreadable_auth_metadata_only(tmp_path):
+    """Preflight must fail closed on unreadable credentials without reading them."""
+    from hermes_cli import kanban_db as kb
+
+    profile = tmp_path / ".hermes" / "profiles" / "copilot-work"
+    profile.mkdir(parents=True)
+    file_body = "credential file body should not appear in diagnostics"
+    auth = profile / "auth.json"
+    auth.write_text(file_body, encoding="utf-8")
+    auth.chmod(0)
+    try:
+        err = kb._worker_profile_preflight_error("copilot-work", str(profile))
+    finally:
+        auth.chmod(0o600)
+
+    assert err is not None
+    assert "auth.json" in err
+    assert "uid=" in err and "gid=" in err and "mode=0o0" in err
+    assert file_body not in err
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses POSIX file permission checks",
+)
+def test_default_spawn_refuses_unreadable_profile_before_popen(monkeypatch, tmp_path):
+    """A doomed worker should be recorded as spawn_failed, not launched."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "copilot-work"
+    profile.mkdir(parents=True)
+    profile.joinpath("config.yaml").write_text("platform_toolsets:\n  cli:\n    - terminal\n", encoding="utf-8")
+    auth = profile / "auth.json"
+    auth.write_text('{"providers": {}}\n', encoding="utf-8")
+    auth.chmod(0)
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+
+    def fail_popen(*_args, **_kwargs):
+        raise AssertionError("Popen must not run after profile preflight failure")
+
+    monkeypatch.setattr(subprocess, "Popen", fail_popen)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    try:
+        with pytest.raises(RuntimeError) as exc:
+            kb._default_spawn(
+                _make_task(kb, assignee="copilot-work"),
+                str(workspace),
+            )
+    finally:
+        auth.chmod(0o600)
+
+    msg = str(exc.value)
+    assert "kanban worker profile preflight failed" in msg
+    assert "auth.json" in msg
+
+
+@pytest.mark.skipif(
+    hasattr(os, "geteuid") and os.geteuid() == 0,
+    reason="root bypasses POSIX file permission checks",
+)
+def test_dispatch_records_profile_preflight_as_spawn_failed(monkeypatch, tmp_path):
+    """Dispatcher should surface profile EACCES as a clear spawn failure."""
+    from hermes_cli import kanban_db as kb
+
+    root = tmp_path / ".hermes"
+    root.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(root))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+
+    profile = root / "profiles" / "copilot-work"
+    profile.mkdir(parents=True)
+    profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    auth = profile / "auth.json"
+    auth.write_text('{"providers": {}}\n', encoding="utf-8")
+    auth.chmod(0)
+
+    try:
+        with kb.connect() as conn:
+            tid = kb.create_task(conn, title="blocked by profile perms", assignee="copilot-work")
+            result = kb.dispatch_once(conn, failure_limit=1)
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert result.spawned == []
+            assert result.auto_blocked == [tid]
+            assert task.status == "blocked"
+            assert task.last_failure_error is not None
+            assert "profile preflight failed" in task.last_failure_error
+            assert "auth.json" in task.last_failure_error
+            runs = kb.list_runs(conn, tid)
+            assert runs[-1].outcome == "gave_up"
+            assert runs[-1].metadata is not None
+            assert runs[-1].metadata["trigger_outcome"] == "spawn_failed"
+    finally:
+        auth.chmod(0o600)
