@@ -67,6 +67,65 @@ def test_root_owned_state_files_repaired_on_boot(
         )
 
 
+def test_root_owned_profile_material_repaired_on_boot(
+    built_image: str, container_name: str,
+) -> None:
+    """Root-owned profile material must be healed without sweeping caches.
+
+    Regression guard for the copilot-work failure mode: a root-context write
+    left profile credentials, logs, and skills owned by root, so the
+    unprivileged Kanban worker could not initialize.  The stage2 repair is
+    intentionally scoped to the Hermes-owned ``profiles/`` tree rather than a
+    broad data-volume chown.
+    """
+    start_container(built_image, container_name)
+
+    docker_exec_sh(
+        container_name,
+        "mkdir -p /opt/data/profiles/copilot-work/logs "
+        "/opt/data/profiles/copilot-work/skills/sample && "
+        "touch /opt/data/profiles/copilot-work/auth.json "
+        "/opt/data/profiles/copilot-work/logs/errors.log "
+        "/opt/data/profiles/copilot-work/skills/sample/SKILL.md && "
+        "chown -R root:root /opt/data/profiles/copilot-work && "
+        "chmod 600 /opt/data/profiles/copilot-work/auth.json "
+        "/opt/data/profiles/copilot-work/skills/sample/SKILL.md",
+        user="root",
+        timeout=10,
+    )
+
+    before = docker_exec_sh(
+        container_name,
+        "stat -c '%U:%G %a %n' "
+        "/opt/data/profiles/copilot-work/auth.json "
+        "/opt/data/profiles/copilot-work/logs/errors.log "
+        "/opt/data/profiles/copilot-work/skills/sample/SKILL.md",
+        user="root",
+        timeout=5,
+    )
+    assert before.returncode == 0, before.stderr
+    assert all(line.startswith("root:root ") for line in before.stdout.splitlines())
+
+    restart_container(container_name)
+
+    after = docker_exec_sh(
+        container_name,
+        "stat -c '%U:%G %a %n' "
+        "/opt/data/profiles/copilot-work/auth.json "
+        "/opt/data/profiles/copilot-work/logs/errors.log "
+        "/opt/data/profiles/copilot-work/skills/sample/SKILL.md && "
+        "test -r /opt/data/profiles/copilot-work/auth.json && "
+        "test -w /opt/data/profiles/copilot-work/logs/errors.log && "
+        "test -r /opt/data/profiles/copilot-work/skills/sample/SKILL.md",
+        timeout=5,
+    )
+    assert after.returncode == 0, after.stderr
+    for line in after.stdout.splitlines():
+        assert line.startswith("hermes:hermes "), (
+            f"expected hermes-owned profile material after restart, got: {line}"
+        )
+
+
 def test_non_allowlisted_host_file_not_touched(
     built_image: str, container_name: str,
 ) -> None:
