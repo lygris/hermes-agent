@@ -145,7 +145,8 @@ class TestCLIJudgeGate:
     """
 
     def _run(self, monkeypatch, *, goal_mode=True, judge_available=True,
-             verdict="done", reason="", complete_ok=True, summary="done"):
+             verdict="done", reason="", complete_ok=True, summary="done",
+             worker_context=True, run_id_env="101", current_run_id=101):
         import argparse
         import types
         from unittest.mock import MagicMock
@@ -155,6 +156,7 @@ class TestCLIJudgeGate:
             goal_mode=goal_mode,
             title="Finish report",
             body="acceptance: criteria",
+            current_run_id=current_run_id,
         )
         fake_conn = MagicMock()
         complete_calls: list = []
@@ -173,7 +175,12 @@ class TestCLIJudgeGate:
         monkeypatch.setattr("hermes_cli.kanban.kb.get_task", lambda conn, tid: fake_task)
         monkeypatch.setattr("hermes_cli.kanban.kb.complete_task", fake_complete_task)
         monkeypatch.setattr("hermes_cli.kanban.kb.connect_closing", fake_connect_closing)
-        monkeypatch.setattr("hermes_cli.kanban._worker_run_id_for", lambda _: None)
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+        if worker_context:
+            monkeypatch.setenv("HERMES_KANBAN_TASK", "t1")
+            if run_id_env is not None:
+                monkeypatch.setenv("HERMES_KANBAN_RUN_ID", run_id_env)
 
         _aux_client = (object(), "judge-model") if judge_available else (None, None)
         monkeypatch.setattr(
@@ -205,3 +212,35 @@ class TestCLIJudgeGate:
         rc, complete_calls = self._run(monkeypatch, goal_mode=False)
         assert rc == 0
         assert complete_calls == ["t1"]
+
+    def test_operator_reconciliation_skips_goal_judge(self, monkeypatch):
+        """A human/operator completing an externally resolved goal-mode card
+        must not be blocked by stale worker-era constraints in the judge."""
+        rc, complete_calls = self._run(
+            monkeypatch,
+            verdict="continue",
+            reason="original card said no merge",
+            worker_context=False,
+            summary="External authorized outcome reconciled by operator",
+        )
+        assert rc == 0
+        assert complete_calls == ["t1"]
+
+    @pytest.mark.parametrize("run_id_env", [None, "", "not-an-int", "100"])
+    def test_worker_cli_completion_fails_closed_without_current_run_id(
+        self, monkeypatch, run_id_env
+    ):
+        """A scoped worker cannot omit, blank, corrupt, or stale its run id.
+
+        HERMES_KANBAN_TASK matching the target is enough to classify this as a
+        dispatcher worker context. Only truly unscoped operator reconciliation
+        may bypass the goal judge/current-run fence.
+        """
+        rc, complete_calls = self._run(
+            monkeypatch,
+            verdict="done",
+            run_id_env=run_id_env,
+            current_run_id=101,
+        )
+        assert rc != 0
+        assert complete_calls == []

@@ -81,6 +81,8 @@ def _task_to_dict(t: kb.Task) -> dict[str, Any]:
         "session_id": t.session_id,
         "workflow_template_id": t.workflow_template_id,
         "current_step_key": t.current_step_key,
+        "recovery_metadata": t.recovery_metadata,
+        "recovery_not_before": t.recovery_not_before,
     }
 
 
@@ -522,6 +524,54 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     p_reassign.add_argument(
         "--reason", default=None,
         help="Human-readable reason (recorded on the reclaimed event)",
+    )
+
+    p_recovery = sub.add_parser(
+        "reconcile-recovery",
+        aliases=["recovery"],
+        help="Dry-run or apply the bounded automatic recovery controller",
+    )
+    p_recovery.add_argument(
+        "--apply",
+        action="store_true",
+        help="Apply allowed recovery actions. Default is dry-run only.",
+    )
+    p_recovery.add_argument("--json", action="store_true")
+    p_recovery.add_argument("--limit", type=int, default=None)
+    p_recovery.add_argument(
+        "--stale-timeout-seconds",
+        type=int,
+        default=None,
+        help="Override kanban.dispatch_stale_timeout_seconds for this pass",
+    )
+    p_recovery.add_argument(
+        "--backoff-base-seconds",
+        type=int,
+        default=None,
+        help="Override kanban.recovery_retry_backoff_base_seconds",
+    )
+    p_recovery.add_argument(
+        "--backoff-max-seconds",
+        type=int,
+        default=None,
+        help="Override kanban.recovery_retry_backoff_max_seconds",
+    )
+
+    p_recovery_meta = sub.add_parser(
+        "recovery-metadata",
+        help="Set or clear explicit typed recovery metadata on a task",
+    )
+    p_recovery_meta.add_argument("task_id")
+    p_recovery_meta.add_argument(
+        "--set",
+        dest="metadata_json",
+        default=None,
+        help="JSON object with version=1 recovery metadata",
+    )
+    p_recovery_meta.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear recovery metadata from the task",
     )
 
     # --- diagnostics (board-wide health) ---
@@ -1052,6 +1102,9 @@ def kanban_command(args: argparse.Namespace) -> int:
             "set-model": _cmd_set_model,
             "reclaim":  _cmd_reclaim,
             "reassign": _cmd_reassign,
+            "reconcile-recovery": _cmd_reconcile_recovery,
+            "recovery": _cmd_reconcile_recovery,
+            "recovery-metadata": _cmd_recovery_metadata,
             "diagnostics": _cmd_diagnostics,
             "diag":     _cmd_diagnostics,
             "link":     _cmd_link,
@@ -1120,6 +1173,9 @@ _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "assign",
     "reclaim",
     "reassign",
+    "reconcile-recovery",
+    "recovery",
+    "recovery-metadata",
     "link",
     "unlink",
     "claim",
@@ -1862,6 +1918,111 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     return 0
 
 
+def _kanban_runtime_config() -> dict:
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        return cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _coerce_positive_int(value, default: int) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return default
+    return parsed if parsed >= 1 else default
+
+
+def _cmd_reconcile_recovery(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_recovery as kr
+
+    cfg = _kanban_runtime_config()
+    limit = _coerce_positive_int(
+        getattr(args, "limit", None) or cfg.get("recovery_reconcile_limit"),
+        100,
+    )
+    stale_timeout = _coerce_positive_int(
+        getattr(args, "stale_timeout_seconds", None)
+        if getattr(args, "stale_timeout_seconds", None) is not None
+        else cfg.get("dispatch_stale_timeout_seconds"),
+        0,
+    )
+    backoff_base = _coerce_positive_int(
+        getattr(args, "backoff_base_seconds", None)
+        if getattr(args, "backoff_base_seconds", None) is not None
+        else cfg.get("recovery_retry_backoff_base_seconds"),
+        60,
+    )
+    backoff_max = _coerce_positive_int(
+        getattr(args, "backoff_max_seconds", None)
+        if getattr(args, "backoff_max_seconds", None) is not None
+        else cfg.get("recovery_retry_backoff_max_seconds"),
+        900,
+    )
+    failure_limit = _coerce_positive_int(cfg.get("failure_limit"), kb.DEFAULT_FAILURE_LIMIT)
+    with kb.connect_closing() as conn:
+        report = kr.reconcile_recovery(
+            conn,
+            dry_run=not bool(getattr(args, "apply", False)),
+            limit=limit,
+            stale_timeout_seconds=stale_timeout,
+            failure_limit=failure_limit,
+            retry_backoff_base_seconds=backoff_base,
+            retry_backoff_max_seconds=backoff_max,
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
+        return 0
+    mode = "APPLY" if getattr(args, "apply", False) else "DRY-RUN"
+    print(f"Recovery reconcile ({mode})")
+    print(f"  reclaimed={report.reclaimed} stale={len(report.stale)} crashed={len(report.crashed)} timed_out={len(report.timed_out)} promoted={report.promoted}")
+    if not report.actions and not report.diagnostics:
+        print("  no recovery actions")
+        return 0
+    for action in report.actions:
+        applied = "applied" if action.applied else "would apply"
+        print(f"  - {action.task_id}: {action.action} ({applied}) — {action.reason}")
+    for diag in report.diagnostics:
+        applied = "blocked" if diag.applied else "would block"
+        print(f"  ! {diag.task_id}: {diag.action} ({applied}) — {diag.reason}")
+    return 0
+
+
+def _cmd_recovery_metadata(args: argparse.Namespace) -> int:
+    from hermes_cli import kanban_recovery as kr
+
+    if bool(getattr(args, "clear", False)) == bool(getattr(args, "metadata_json", None)):
+        print("kanban recovery-metadata: pass exactly one of --set JSON or --clear", file=sys.stderr)
+        return 2
+    metadata = None
+    if getattr(args, "metadata_json", None):
+        try:
+            metadata = json.loads(args.metadata_json)
+        except json.JSONDecodeError as exc:
+            print(f"kanban recovery-metadata: invalid JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(metadata, dict):
+            print("kanban recovery-metadata: --set must be a JSON object", file=sys.stderr)
+            return 2
+        if not kr.parse_recovery_metadata(metadata):
+            print("kanban recovery-metadata: metadata must include version=1", file=sys.stderr)
+            return 2
+    with kb.connect_closing() as conn:
+        if not kr.set_task_recovery_metadata(
+            conn,
+            args.task_id,
+            metadata,
+            actor=_profile_author(),
+        ):
+            print(f"no such task: {args.task_id}", file=sys.stderr)
+            return 1
+    print(("Cleared" if metadata is None else "Set") + f" recovery metadata on {args.task_id}")
+    return 0
+
+
 def _cmd_diagnostics(args: argparse.Namespace) -> int:
     """List active diagnostics on the board. Wraps the same rule engine
     the dashboard uses, so CLI output matches what the UI shows.
@@ -2138,6 +2299,36 @@ def _worker_run_id_for(task_id: str) -> Optional[int]:
         return None
 
 
+def _verified_worker_run_id_for(task_id: str, task: Any) -> tuple[Optional[int], Optional[str]]:
+    """Return the scoped worker run id, or a fail-closed error message.
+
+    A matching ``HERMES_KANBAN_TASK`` means the CLI is being invoked from the
+    dispatcher-owned worker context.  That path must never silently degrade to
+    unscoped/operator completion when ``HERMES_KANBAN_RUN_ID`` is absent,
+    malformed, or stale; otherwise a worker terminal command can bypass the
+    goal judge and the current-run fence.  Only calls with no matching task env
+    are true operator/external reconciliation and may return ``(None, None)``.
+    """
+    if os.environ.get("HERMES_KANBAN_TASK") != task_id:
+        return None, None
+    raw = os.environ.get("HERMES_KANBAN_RUN_ID")
+    if raw is None or not raw.strip():
+        return None, "scoped worker completion requires HERMES_KANBAN_RUN_ID"
+    try:
+        run_id = int(raw.strip())
+    except ValueError:
+        return None, f"invalid HERMES_KANBAN_RUN_ID for scoped worker completion: {raw!r}"
+    current_run_id = getattr(task, "current_run_id", None)
+    if current_run_id is None:
+        return None, "scoped worker completion found no current run on the task"
+    if int(current_run_id) != run_id:
+        return None, (
+            "scoped worker completion run id is stale: "
+            f"env={run_id} current={int(current_run_id)}"
+        )
+    return run_id, None
+
+
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
     ids = list(args.task_ids or [])
@@ -2169,13 +2360,23 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     failed: list[str] = []
     with kb.connect_closing() as conn:
         for tid in ids:
+            task = kb.get_task(conn, tid)
+            worker_run_id, worker_scope_error = _verified_worker_run_id_for(tid, task)
+            if worker_scope_error:
+                print(f"kanban: {worker_scope_error}", file=sys.stderr)
+                failed.append(tid)
+                continue
             # Goal-mode pre-completion judge gate (mirrors the gate in
             # tools/kanban_tools.py:_handle_complete — Issue #38367).
             # Without this, a goal_mode worker can call
             # `hermes kanban complete <id>` from the terminal tool and
             # bypass the auxiliary judge that the tool-call path enforces.
-            task = kb.get_task(conn, tid)
-            if task and task.goal_mode:
+            # Apply it only to the dispatcher-spawned worker that owns the
+            # current run.  Human/operator reconciliation (for example an
+            # externally authorized PR merge after the original card said
+            # "do not merge") must be able to terminalize the task without the
+            # judge re-litigating stale worker-era constraints.
+            if task and task.goal_mode and worker_run_id is not None:
                 judge_available = False
                 try:
                     from agent.auxiliary_client import get_text_auxiliary_client
@@ -2218,7 +2419,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 result=args.result,
                 summary=summary,
                 metadata=metadata,
-                expected_run_id=_worker_run_id_for(tid),
+                expected_run_id=worker_run_id,
             ):
                 failed.append(tid)
                 print(f"cannot complete {tid} (unknown id or terminal state)", file=sys.stderr)
@@ -2459,6 +2660,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         max_in_progress_per_profile = _coerce_positive_int(
             _kanban_cfg.get("max_in_progress_per_profile")
         )
+        max_in_progress_by_profile = _kanban_cfg.get("max_in_progress_by_profile")
+        max_in_progress_pools = _kanban_cfg.get("max_in_progress_pools")
         max_in_progress = _coerce_positive_int(_kanban_cfg.get("max_in_progress"))
         # CLI --max overrides config kanban.max_spawn when both are present;
         # CLI is the more explicit signal so it wins.
@@ -2469,6 +2672,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except Exception:
         default_assignee = None
         max_in_progress_per_profile = None
+        max_in_progress_by_profile = None
+        max_in_progress_pools = None
         max_in_progress = None
         max_spawn = getattr(args, "max", None)
     with kb.connect_closing() as conn:
@@ -2480,6 +2685,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
+            max_in_progress_pools=max_in_progress_pools,
         )
     if getattr(args, "json", False):
         print(json.dumps({
@@ -2499,6 +2706,17 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
                 {"task_id": tid, "assignee": who, "current": current}
                 for (tid, who, current) in res.skipped_per_profile_capped
             ],
+            "skipped_pool_capped": [
+                {
+                    "task_id": tid,
+                    "assignee": who,
+                    "pool": pool,
+                    "current": current,
+                    "cap": cap,
+                }
+                for (tid, who, pool, current, cap) in res.skipped_pool_capped
+            ],
+            "cap_config_warnings": res.cap_config_warnings,
             "auto_assigned_default": res.auto_assigned_default,
         }, indent=2))
         return 0
@@ -2532,6 +2750,15 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
             print(
                 f"Deferred ({who} at per-profile cap, {current} running): {tid}"
             )
+    if res.skipped_pool_capped:
+        for tid, who, pool, current, cap in res.skipped_pool_capped:
+            print(
+                f"Deferred ({who} in pool {pool!r} at cap {cap}, {current} running): {tid}"
+            )
+    if res.cap_config_warnings:
+        print("Cap config warnings:")
+        for warning in res.cap_config_warnings:
+            print(f"  - {warning}")
     if res.skipped_nonspawnable:
         print(
             f"Skipped (non-spawnable assignee — terminal lane, OK): "
