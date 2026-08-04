@@ -1156,9 +1156,36 @@ def build_turn_context(
     if agent._memory_manager:
         try:
             _query = original_user_message if isinstance(original_user_message, str) else ""
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(_query) or ""
+            _dedupe_refs: list[str] = []
+            _store = getattr(agent, "_memory_store", None)
+            if _store is not None:
+                try:
+                    if getattr(agent, "_memory_enabled", False):
+                        _block = _store.format_for_system_prompt("memory") or ""
+                        if _block:
+                            _dedupe_refs.append(_block)
+                    if getattr(agent, "_user_profile_enabled", False):
+                        _block = _store.format_for_system_prompt("user") or ""
+                        if _block:
+                            _dedupe_refs.append(_block)
+                except Exception:
+                    pass
+            if plugin_user_context:
+                _dedupe_refs.append(plugin_user_context)
+            ext_prefetch_cache = agent._memory_manager.prefetch_all(
+                _query,
+                session_id=getattr(agent, "session_id", "") or "",
+                dedupe_references=_dedupe_refs,
+            ) or ""
         except Exception:
             pass
+
+    try:
+        agent._last_memory_auto_injection = (
+            agent._memory_manager.last_prefetch_totals() if agent._memory_manager else {}
+        )
+    except Exception:
+        agent._last_memory_auto_injection = {}
 
     # ── api_content sidecar: persist what you send ──
     # The prefetch/plugin context above is injected into the API copy of this

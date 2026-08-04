@@ -127,6 +127,20 @@ def test_repeated_crashes_truncates_huge_tracebacks():
 
 
 
+def test_cap_config_warning_diagnostic_surfaces_ignored_entries():
+    task = _task(status="ready")
+    diags = kd.compute_task_diagnostics(
+        task,
+        [],
+        [],
+        config={"cap_config_warnings": ["unknown profile 'ghost'"]},
+    )
+    d = next(d for d in diags if d.kind == "kanban_cap_config_warnings")
+    assert d.severity == "warning"
+    assert "ghost" in d.data["warnings"][0]
+    assert d.actions[0].suggested is True
+
+
 # ---------------------------------------------------------------------------
 # Integration — runs through real kanban_db so sqlite.Row fields work
 # ---------------------------------------------------------------------------

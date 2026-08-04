@@ -1109,11 +1109,9 @@ class GatewayKanbanWatchersMixin:
                 default_assignee,
             )
 
-        # Read kanban.max_in_progress_per_profile — per-profile concurrency
-        # cap (#21582). When set, no single profile gets more than N
-        # workers running at once, even if the global max_in_progress
-        # would allow it. Prevents one profile's local model / API quota
-        # / browser pool from being overwhelmed by a fan-out.
+        # Read kanban.max_in_progress_per_profile — legacy scalar fallback.
+        # More specific mapping/pool config is validated in kanban_db on each
+        # tick so warnings stay identical between CLI and gateway dispatch.
         raw_per_profile = kanban_cfg.get("max_in_progress_per_profile", None)
         max_in_progress_per_profile = None
         if raw_per_profile is not None:
@@ -1137,6 +1135,16 @@ class GatewayKanbanWatchersMixin:
                         "kanban dispatcher: max_in_progress_per_profile=%d",
                         max_in_progress_per_profile,
                     )
+        max_in_progress_by_profile = kanban_cfg.get("max_in_progress_by_profile")
+        max_in_progress_pools = kanban_cfg.get("max_in_progress_pools")
+        recovery_enabled = bool(kanban_cfg.get("recovery_enabled", False))
+        recovery_reconcile_limit = kanban_cfg.get("recovery_reconcile_limit", 100)
+        recovery_retry_backoff_base_seconds = kanban_cfg.get(
+            "recovery_retry_backoff_base_seconds", 60
+        )
+        recovery_retry_backoff_max_seconds = kanban_cfg.get(
+            "recovery_retry_backoff_max_seconds", 900
+        )
 
         # Initial delay so the gateway finishes wiring adapters before the
         # dispatcher spawns workers (those workers may hit gateway notify
@@ -1222,6 +1230,35 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
+                if recovery_enabled:
+                    try:
+                        from hermes_cli import kanban_recovery as _kr
+
+                        recovery_report = _kr.reconcile_recovery(
+                            conn,
+                            dry_run=False,
+                            limit=int(recovery_reconcile_limit or 100),
+                            stale_timeout_seconds=stale_timeout_seconds,
+                            failure_limit=failure_limit,
+                            retry_backoff_base_seconds=int(
+                                recovery_retry_backoff_base_seconds or 60
+                            ),
+                            retry_backoff_max_seconds=int(
+                                recovery_retry_backoff_max_seconds or 900
+                            ),
+                        )
+                        if recovery_report.actions or recovery_report.diagnostics:
+                            logger.info(
+                                "kanban recovery: board %s actions=%d diagnostics=%d",
+                                slug,
+                                len(recovery_report.actions),
+                                len(recovery_report.diagnostics),
+                            )
+                    except Exception:
+                        logger.exception(
+                            "kanban recovery: board %s reconcile failed; continuing dispatch",
+                            slug,
+                        )
                 return _kb.dispatch_once(
                     conn,
                     board=slug,
@@ -1231,6 +1268,8 @@ class GatewayKanbanWatchersMixin:
                     stale_timeout_seconds=stale_timeout_seconds,
                     default_assignee=default_assignee,
                     max_in_progress_per_profile=max_in_progress_per_profile,
+                    max_in_progress_by_profile=max_in_progress_by_profile,
+                    max_in_progress_pools=max_in_progress_pools,
                 )
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
