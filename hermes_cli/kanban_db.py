@@ -9318,6 +9318,75 @@ def _rotated_log_path(log_path: Path, generation: int) -> Path:
     return log_path.with_suffix(log_path.suffix + f".{generation}")
 
 
+_WORKER_LOG_NAME_RE = re.compile(r"^t_[0-9a-f]{8}\.log$")
+
+
+def _looks_like_worker_task_log(log_path: Path) -> bool:
+    """Return true for the per-task log filename shape the dispatcher owns."""
+    return bool(_WORKER_LOG_NAME_RE.fullmatch(log_path.name))
+
+
+def _runtime_hermes_ids() -> Optional[tuple[int, int]]:
+    """Return the runtime ``hermes`` uid/gid when available.
+
+    Docker images may remap the in-image ``hermes`` account via PUID/PGID at
+    boot, so callers must resolve the account live instead of hard-coding
+    10000:10000. Host installs may not have a ``hermes`` account; in that case
+    there is nothing sensible for a root dispatcher to chown to.
+    """
+    try:
+        import pwd
+
+        ent = pwd.getpwnam("hermes")
+        return int(ent.pw_uid), int(ent.pw_gid)
+    except Exception:
+        return None
+
+
+def _running_as_root() -> bool:
+    get_euid = getattr(os, "geteuid", None)
+    if not callable(get_euid):
+        return False
+    return get_euid() == 0
+
+
+def _open_worker_log_for_append(log_path: Path):
+    """Open a worker log for append and make root-created logs appendable.
+
+    In the s6 container, the gateway supervisor can run the dispatcher in a
+    root context while worker profiles run as the unprivileged ``hermes`` user.
+    A plain ``open(..., "ab")`` therefore creates ``t_*.log`` as root-owned
+    0644, and retries/reassigned workers later cannot append.  When this
+    dispatcher is root, repair only the exact per-task log fd it just opened:
+    chown it to the live hermes UID/GID and strip group/other write bits.  No
+    directory sweeps and no world-writable modes.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(log_path), flags, 0o644)
+    try:
+        if _running_as_root() and _looks_like_worker_task_log(log_path):
+            ids = _runtime_hermes_ids()
+            if ids is not None:
+                uid, gid = ids
+                try:
+                    os.fchown(fd, uid, gid)
+                except OSError as exc:
+                    _log.debug("kanban worker: chown log %s skipped (%s)", log_path, exc)
+            try:
+                mode = os.fstat(fd).st_mode & 0o777
+                safe_mode = (mode | 0o600) & ~0o022
+                if safe_mode != mode:
+                    os.fchmod(fd, safe_mode)
+            except OSError as exc:
+                _log.debug("kanban worker: chmod log %s skipped (%s)", log_path, exc)
+        return os.fdopen(fd, "ab")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def _rotate_worker_log(
     log_path: Path,
     max_bytes: int,
@@ -9921,8 +9990,10 @@ def _default_spawn(
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
 
-    # Use 'a' so a re-run on unblock appends rather than overwrites.
-    log_f = open(log_path, "ab")
+    # Use append so a re-run on unblock appends rather than overwrites.  The
+    # helper also fixes the s6/root-dispatcher ownership edge case for this
+    # exact task log without broadening permissions.
+    log_f = _open_worker_log_for_append(log_path)
     try:
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,

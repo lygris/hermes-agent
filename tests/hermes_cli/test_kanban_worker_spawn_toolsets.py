@@ -138,6 +138,53 @@ def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_p
     assert args.query == "work kanban task t_spawn_tools"
 
 
+
+def test_default_spawn_repairs_root_created_task_log_before_append(monkeypatch, tmp_path):
+    """Root-run dispatchers must not strand logs unreadable to worker profiles.
+
+    A gateway supervisor can run the dispatcher as root and create
+    ``kanban/logs/t_*.log`` as root:root 0644. The worker process then runs as
+    the hermes UID/GID and needs to append to the same task log on retries.
+    Before opening the file for append, the dispatcher should narrowly chown
+    that exact task log to the hermes runtime user/group, not broaden modes.
+    """
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+
+    chowns: list[tuple[int, int]] = []
+    monkeypatch.setattr(kb, "_runtime_hermes_ids", lambda: (10000, 10000))
+    monkeypatch.setattr(kb.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(kb.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+
+    class FakeProc:
+        pid = 4245
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProc())
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log_dir = root / "kanban" / "logs"
+    log_dir.mkdir(parents=True)
+    log_path = log_dir / "t_deadbeef.log"
+    log_path.write_bytes(b"previous attempt\n")
+    log_path.chmod(0o644)
+
+    task = _make_task(kb, assignee="elias")
+    task.id = "t_deadbeef"
+    pid = kb._default_spawn(task, str(workspace))
+
+    assert pid == 4245
+    assert chowns == [(10000, 10000)]
+    assert (log_path.stat().st_mode & 0o777) == 0o644
+
 def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "elias"

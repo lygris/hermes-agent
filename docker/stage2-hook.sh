@@ -225,6 +225,80 @@ tree_has_non_hermes_owner() {
     find "$target" \( ! -user hermes -o ! -group hermes \) -print -quit 2>/dev/null | grep -q .
 }
 
+repair_kanban_task_logs() {
+    hermes_uid="$(id -u hermes 2>/dev/null || true)"
+    hermes_gid="$(id -g hermes 2>/dev/null || true)"
+    [ -n "$hermes_uid" ] && [ -n "$hermes_gid" ] || return 0
+    for log_root in "$HERMES_HOME/kanban/logs" "$HERMES_HOME/kanban/boards"/*/logs; do
+        [ -d "$log_root" ] || continue
+        if refuse_symlinked_path "kanban task-log repair" "$log_root"; then
+            continue
+        fi
+        find "$log_root" -maxdepth 1 -type f -name 't_????????.log' | while IFS= read -r task_log; do
+            basename "$task_log" | grep -Eq '^t_[0-9a-f]{8}\.log$' || continue
+            owner="$(stat -c '%u:%g' "$task_log" 2>/dev/null || true)"
+            if [ "$owner" != "$hermes_uid:$hermes_gid" ]; then
+                chown hermes:hermes "$task_log" 2>/dev/null || true
+            fi
+            chmod u+rw,go-w "$task_log" 2>/dev/null || true
+        done
+    done
+}
+
+repair_kanban_task_logs
+
+repair_profile_auth_and_logs() {
+    for profile_dir in "$HERMES_HOME/profiles"/*; do
+        [ -d "$profile_dir" ] || continue
+        if refuse_symlinked_path "profile auth/log repair" "$profile_dir"; then
+            continue
+        fi
+        auth_file="$profile_dir/auth.json"
+        if [ -f "$auth_file" ] && ! refuse_symlinked_path "profile auth repair" "$auth_file"; then
+            python3 - "$auth_file" <<'PY' 2>/dev/null || true
+import os, pwd, stat, sys
+p = sys.argv[1]
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(0)
+    ent = pwd.getpwnam("hermes")
+    os.fchown(fd, ent.pw_uid, ent.pw_gid)
+    os.fchmod(fd, 0o600)
+finally:
+    os.close(fd)
+PY
+        fi
+        logs_dir="$profile_dir/logs"
+        if [ -d "$logs_dir" ] && ! refuse_symlinked_path "profile log repair" "$logs_dir"; then
+            for log_file in agent.log errors.log gateway.log gui.log; do
+                profile_log="$logs_dir/$log_file"
+                if [ -f "$profile_log" ] && ! refuse_symlinked_path "profile log repair" "$profile_log"; then
+                    python3 - "$profile_log" <<'PY' 2>/dev/null || true
+import os, pwd, stat, sys
+p = sys.argv[1]
+flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(p, flags)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(0)
+    ent = pwd.getpwnam("hermes")
+    os.fchown(fd, ent.pw_uid, ent.pw_gid)
+    os.fchmod(fd, (st.st_mode | 0o600) & ~0o022)
+finally:
+    os.close(fd)
+PY
+                fi
+            done
+        fi
+    done
+}
+
+repair_profile_auth_and_logs
+
 needs_chown=false
 if [ "$(stat -c %u "$HERMES_HOME" 2>/dev/null)" != "$actual_hermes_uid" ]; then
     needs_chown=true

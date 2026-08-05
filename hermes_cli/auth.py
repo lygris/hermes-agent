@@ -976,6 +976,148 @@ def _auth_file_path() -> Path:
     return path
 
 
+def _runtime_hermes_ids() -> Optional[tuple[int, int]]:
+    """Return the live runtime ``hermes`` uid/gid when this install has one."""
+    try:
+        import pwd
+
+        ent = pwd.getpwnam("hermes")
+        return int(ent.pw_uid), int(ent.pw_gid)
+    except Exception:
+        return None
+
+
+def _running_as_root() -> bool:
+    get_euid = getattr(os, "geteuid", None)
+    if not callable(get_euid):
+        return False
+    return get_euid() == 0
+
+
+def _path_has_symlink_component(path: Path, stop: Path) -> bool:
+    """Return True if ``path`` or any parent below ``stop`` is a symlink."""
+    try:
+        cur = path
+        stop_abs = stop.absolute()
+        while True:
+            if cur.is_symlink():
+                return True
+            if cur.absolute() == stop_abs:
+                return False
+            parent = cur.parent
+            if parent == cur:
+                return False
+            cur = parent
+    except OSError:
+        return True
+
+
+def _auth_store_path_is_confined(path: Path) -> bool:
+    """Allow ownership repair only for exact Hermes auth-store locations."""
+    if path.name != "auth.json":
+        return False
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        roots = [get_hermes_home(), get_default_hermes_root()]
+    except Exception:
+        roots = [get_hermes_home()]
+    path_abs = path.absolute()
+    for root in roots:
+        root_abs = root.absolute()
+        try:
+            rel = path_abs.relative_to(root_abs)
+        except ValueError:
+            continue
+        if rel.parts == ("auth.json",):
+            return not _path_has_symlink_component(path_abs, root_abs)
+        if (
+            len(rel.parts) == 3
+            and rel.parts[0] == "profiles"
+            and rel.parts[2] == "auth.json"
+        ):
+            return not _path_has_symlink_component(path_abs, root_abs)
+    return False
+
+
+def _prepare_auth_store_temp_fd_if_root(auth_file: Path, fd: int) -> None:
+    """Keep root-context auth writes readable by the runtime Hermes user.
+
+    A root-run gateway can refresh/profile-write ``auth.json`` via atomic
+    replace, leaving it root:root 0600. Profile workers then cannot read their
+    own credential store. When running as root, bind ownership/mode changes to
+    the O_EXCL temp-file descriptor before publication so we never do a
+    path-based privileged chown/chmod that a profile worker could race with a
+    symlink swap.
+    """
+    if not _running_as_root() or not _auth_store_path_is_confined(auth_file):
+        return
+    ids = _runtime_hermes_ids()
+    if ids is None:
+        return
+    uid, gid = ids
+    try:
+        os.fchown(fd, uid, gid)
+    except OSError:
+        pass
+    try:
+        os.fchmod(fd, stat.S_IRUSR | stat.S_IWUSR)
+    except OSError:
+        pass
+
+
+def _save_auth_store_root_secure(auth_file: Path, payload: str) -> Optional[Path]:
+    """Root-only auth write path with fd-bound ownership and rename.
+
+    Returns ``None`` when the caller should use the normal non-root path. When
+    active, every privileged operation is bound to either the already-open temp
+    file descriptor or the already-open parent directory descriptor; no
+    path-based chown/chmod and no symlink-preserving replace are used.
+    """
+    if not _running_as_root() or not _auth_store_path_is_confined(auth_file):
+        return None
+    if not hasattr(os, "O_NOFOLLOW"):
+        raise OSError("refusing root auth-store write without O_NOFOLLOW support")
+
+    tmp_name = f"{auth_file.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
+    dir_fd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
+        dir_fd = os.open(str(auth_file.parent), flags)
+        fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            stat.S_IRUSR | stat.S_IWUSR,
+            dir_fd=dir_fd,
+        )
+        _prepare_auth_store_temp_fd_if_root(auth_file, fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = None
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, auth_file.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.fsync(dir_fd)
+        return auth_file
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if dir_fd is not None:
+            try:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    pass
+            finally:
+                os.close(dir_fd)
+
+
 def _global_auth_file_path() -> Optional[Path]:
     """Return the global-root auth.json when the process is in profile mode.
 
@@ -1253,6 +1395,11 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
     auth_store["version"] = AUTH_STORE_VERSION
     auth_store["updated_at"] = datetime.now(timezone.utc).isoformat()
     payload = json.dumps(auth_store, indent=2) + "\n"
+    if _running_as_root():
+        root_secure = _save_auth_store_root_secure(auth_file, payload)
+        if root_secure is None:
+            raise OSError(f"refusing root auth-store write outside confined path: {auth_file}")
+        return root_secure
     tmp_path = auth_file.with_name(f"{auth_file.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}")
     try:
         # Create with 0o600 atomically via os.open(O_EXCL) + fdopen to close
@@ -1264,6 +1411,7 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
             os.O_WRONLY | os.O_CREAT | os.O_EXCL,
             stat.S_IRUSR | stat.S_IWUSR,
         )
+        _prepare_auth_store_temp_fd_if_root(auth_file, fd)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)
             handle.flush()
@@ -1284,11 +1432,6 @@ def _save_auth_store(auth_store: Dict[str, Any], target_path: Optional[Path] = N
                 tmp_path.unlink()
         except OSError:
             pass
-    # Restrict file permissions to owner only
-    try:
-        auth_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
-    except OSError:
-        pass
     return auth_file
 
 

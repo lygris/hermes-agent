@@ -126,3 +126,29 @@ def test_stage2_skips_recursive_repairs_when_tree_is_already_owned(
     assert 'if [ -d "$HERMES_HOME/cron" ] && tree_has_non_hermes_owner "$HERMES_HOME/cron"; then' in stage2_text
     assert 'if [ -d "$HERMES_HOME/platforms/pairing" ] && tree_has_non_hermes_owner "$HERMES_HOME/platforms/pairing"; then' in stage2_text
     assert 'if [ -d "$HERMES_HOME/pairing" ] && tree_has_non_hermes_owner "$HERMES_HOME/pairing"; then' in stage2_text
+
+
+def test_stage2_repairs_only_task_shaped_kanban_logs(stage2_text: str) -> None:
+    """Container startup migration should repair only narrow task-log paths."""
+    assert 'repair_kanban_task_logs() {' in stage2_text
+    assert 'for log_root in "$HERMES_HOME/kanban/logs" "$HERMES_HOME/kanban/boards"/*/logs; do' in stage2_text
+    assert "find \"$log_root\" -maxdepth 1 -type f -name 't_????????.log'" in stage2_text
+    assert "grep -Eq '^t_[0-9a-f]{8}\\.log$'" in stage2_text
+    assert 'chown hermes:hermes "$task_log"' in stage2_text
+    assert 'chmod u+rw,go-w "$task_log"' in stage2_text
+    assert 'chmod -R' not in stage2_text
+
+
+def test_stage2_repairs_only_profile_auth_and_known_logs(stage2_text: str) -> None:
+    """Profile startup repair must stay on exact auth/log paths and modes."""
+    assert 'repair_profile_auth_and_logs() {' in stage2_text
+    assert 'for profile_dir in "$HERMES_HOME/profiles"/*; do' in stage2_text
+    assert 'auth_file="$profile_dir/auth.json"' in stage2_text
+    assert 'for log_file in agent.log errors.log gateway.log gui.log; do' in stage2_text
+    assert 'refuse_symlinked_path "profile auth/log repair" "$profile_dir"' in stage2_text
+    assert 'refuse_symlinked_path "profile auth repair" "$auth_file"' in stage2_text
+    assert 'refuse_symlinked_path "profile log repair" "$profile_log"' in stage2_text
+    assert 'getattr(os, "O_NOFOLLOW", 0)' in stage2_text
+    assert 'os.fchown(fd, ent.pw_uid, ent.pw_gid)' in stage2_text
+    assert 'os.fchmod(fd, 0o600)' in stage2_text
+    assert 'os.fchmod(fd, (st.st_mode | 0o600) & ~0o022)' in stage2_text
