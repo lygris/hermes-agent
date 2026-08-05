@@ -395,6 +395,50 @@ class GatewayAuthorizationMixin:
         5. Default: deny
         """
         from gateway.run import logger
+
+        # Multiplex auth gates read profile-scoped allowlists/allow-all flags.
+        # Most inbound message paths already enter ``_profile_runtime_scope``
+        # before reaching this method, but restored/busy/session-maintenance
+        # paths can re-check authorization later with only ``source.profile`` as
+        # routing evidence.  If we let those unscoped calls continue,
+        # ``_platform_gate_env`` falls back to process-global os.environ and a
+        # secondary profile can inherit the primary profile's allowlist.  Scope
+        # the authorization check at the choke point so sibling auth paths stay
+        # isolated instead of fixing one call site at a time.
+        try:
+            from agent.secret_scope import (
+                current_secret_scope,
+                is_multiplex_active,
+                reset_secret_scope,
+                set_secret_scope,
+            )
+        except Exception:
+            logger.debug("Multiplex auth scope setup skipped", exc_info=True)
+        else:
+            if is_multiplex_active() and current_secret_scope() is None:
+                resolver = getattr(self, "_resolve_profile_home_for_source", None)
+                if callable(resolver):
+                    profile_home = None
+                    try:
+                        profile_home = resolver(source)
+                    except Exception:
+                        logger.debug("Multiplex auth profile resolution failed", exc_info=True)
+                    if profile_home is not None:
+                        from pathlib import Path
+                        from gateway.run import _profile_runtime_scope
+
+                        with _profile_runtime_scope(Path(str(profile_home))):
+                            return self._is_user_authorized(source)
+                # Partial test runners or non-standard callers may not carry
+                # the profile-home resolver.  Still fail closed for platform
+                # gates by installing an empty authoritative scope rather than
+                # borrowing process-global allowlists.
+                token = set_secret_scope({})
+                try:
+                    return self._is_user_authorized(source)
+                finally:
+                    reset_secret_scope(token)
+
         # Home Assistant events are system-generated (state changes), not
         # user-initiated messages.  The HASS_TOKEN already authenticates the
         # connection, so HA events are always authorized.

@@ -1,13 +1,17 @@
 """Regression tests for multiplex profile-aware own-policy authorization."""
 
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
+import asyncio
+import threading
 
 import pytest
 
 from agent import secret_scope as ss
 from gateway.config import GatewayConfig, Platform, PlatformConfig
-from gateway.session import SessionSource
+from gateway.platforms.base import MessageEvent, MessageType, build_session_key
+from gateway.session import SessionEntry, SessionSource
 
 
 def _clear_auth_env(monkeypatch) -> None:
@@ -206,3 +210,138 @@ def test_secondary_discord_allow_all_does_not_inherit_process_env(monkeypatch):
         assert runner._is_user_authorized(_discord_dm_source("random-user")) is False
     finally:
         ss.reset_secret_scope(tok)
+
+
+def _make_busy_discord_runner(monkeypatch, tmp_path):
+    """Runner shape for busy-message authz checks."""
+    runner = _make_discord_runner(monkeypatch)
+    runner._busy_input_mode = "interrupt"
+    runner._busy_text_mode = "interrupt"
+    runner._draining = False
+    runner._sessions = {}
+    runner._pending_messages = {}
+    runner._busy_ack_ts = {}
+    runner.hooks = MagicMock()
+    runner.hooks.emit = AsyncMock()
+    runner._resolve_profile_home_for_source = lambda _source: tmp_path
+    return runner
+
+
+@pytest.mark.asyncio
+async def test_busy_auth_scopes_secondary_profile_before_authorization(
+    monkeypatch, tmp_path
+):
+    """Busy follow-up auth must not inherit the primary process env allowlist."""
+    runner = _make_busy_discord_runner(monkeypatch, tmp_path)
+
+    source = _discord_dm_source(profile="coder")
+    event = MessageEvent(
+        text="follow up",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="m1",
+    )
+    session_key = build_session_key(source)
+    running_agent = MagicMock()
+    runner._session_state(session_key).turn.agent = running_agent
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "user-1")
+    monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "false")
+    ss.set_multiplex_active(True)
+
+    handled = await runner._handle_active_session_busy_message(event, session_key)
+
+    assert handled is True
+    running_agent.interrupt.assert_not_called()
+    assert runner._pending_messages == {}
+
+
+@pytest.mark.asyncio
+async def test_busy_auth_honors_secondary_profile_allowlist(monkeypatch, tmp_path):
+    """Busy follow-up auth must still honor the secondary profile's own allowlist."""
+    runner = _make_busy_discord_runner(monkeypatch, tmp_path)
+    (tmp_path / ".env").write_text("DISCORD_ALLOWED_USERS=user-1\n", encoding="utf-8")
+
+    source = _discord_dm_source(profile="coder")
+    event = MessageEvent(
+        text="follow up",
+        message_type=MessageType.TEXT,
+        source=source,
+        message_id="m1",
+    )
+    session_key = build_session_key(source)
+    running_agent = MagicMock()
+    runner._session_state(session_key).turn.agent = running_agent
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "primary-user")
+    monkeypatch.setenv("HERMES_GATEWAY_BUSY_ACK_ENABLED", "false")
+    ss.set_multiplex_active(True)
+
+    handled = await runner._handle_active_session_busy_message(event, session_key)
+
+    assert handled is True
+    running_agent.interrupt.assert_called_once_with("follow up")
+
+
+def _make_auto_resume_discord_runner(monkeypatch, tmp_path):
+    """Runner shape for startup auto-resume authz checks."""
+    runner = _make_discord_runner(monkeypatch)
+    runner._sessions = {}
+    runner._background_tasks = set()
+    runner._startup_restore_in_progress = False
+    runner._resolve_profile_home_for_source = lambda _source: tmp_path
+    runner._restart_loop_guard_config = lambda: (999, 60)
+    runner._run_startup_resume_event = AsyncMock()
+    runner._persist_active_agents = MagicMock()
+    return runner
+
+
+def _install_resume_entry(runner, source):
+    """Install one fresh resume-pending entry for *source*."""
+    session_key = build_session_key(source)
+    now = datetime.now()
+    runner.session_store = SimpleNamespace(
+        _lock=threading.Lock(),
+        _entries={
+            session_key: SessionEntry(
+                session_key=session_key,
+                session_id="session-1",
+                created_at=now,
+                updated_at=now,
+                origin=source,
+                platform=Platform.DISCORD,
+                chat_type="dm",
+                resume_pending=True,
+                resume_reason="restart_timeout",
+                last_resume_marked_at=now,
+            )
+        },
+        _ensure_loaded_locked=lambda: None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_resume_auth_scopes_secondary_profile_before_authorization(
+    monkeypatch, tmp_path
+):
+    """Startup auto-resume auth must not inherit the primary process env allowlist."""
+    runner = _make_auto_resume_discord_runner(monkeypatch, tmp_path)
+    _install_resume_entry(runner, _discord_dm_source(profile="coder"))
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "user-1")
+    ss.set_multiplex_active(True)
+
+    assert runner._schedule_resume_pending_sessions() == 0
+    assert runner._run_startup_resume_event.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_auto_resume_auth_honors_secondary_profile_allowlist(monkeypatch, tmp_path):
+    """Startup auto-resume auth must still honor the secondary profile's allowlist."""
+    runner = _make_auto_resume_discord_runner(monkeypatch, tmp_path)
+    source = _discord_dm_source(profile="coder")
+    _install_resume_entry(runner, source)
+    (tmp_path / ".env").write_text("DISCORD_ALLOWED_USERS=user-1\n", encoding="utf-8")
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "primary-user")
+    ss.set_multiplex_active(True)
+
+    assert runner._schedule_resume_pending_sessions() == 1
+    await asyncio.sleep(0)
+    assert runner._run_startup_resume_event.await_count == 1
