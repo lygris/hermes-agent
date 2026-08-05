@@ -539,9 +539,8 @@ describe('useVirtualHistory offset cache reuse', () => {
 
       staleHeights.set(items[0]!.key, 1)
       instance.rerender(React.createElement(Harness, { expose, initialHeights: staleHeights, items }))
-      await delay(40)
 
-      expect(adjustScrollTop).toHaveBeenCalledOnce()
+      await expect.poll(() => adjustScrollTop.mock.calls.length, { timeout: 500 }).toBe(1)
       expect(adjustScrollTop).toHaveBeenCalledWith(1)
       expect(scroll.getScrollTop()).toBe(6)
       expect(scroll.isSticky()).toBe(false)

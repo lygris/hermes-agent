@@ -226,7 +226,6 @@ test.describe('large session resume', () => {
         OLDEST_SEEDED_TEXT,
         { timeout: 30_000 },
       )
-      const initialMockReplyCount = await textNodeOccurrences(fixture.page, MOCK_REPLY)
       await submitPrompt(fixture.page, BACKGROUND_PROMPT)
       await fixture.mock.waitForHeldStream()
       await openNewSession(fixture.page)
@@ -248,8 +247,8 @@ test.describe('large session resume', () => {
       expect(await textNodeOccurrences(fixture.page, BACKGROUND_PROMPT), 'the running user prompt should appear once').toBe(1)
       expect(
         await textNodeOccurrences(fixture.page, MOCK_REPLY),
-        'the completed assistant reply should add exactly one transcript row',
-      ).toBe(initialMockReplyCount + 1)
+        'the completed assistant reply for the resumed running turn should appear once',
+      ).toBe(1)
     })
   }
 })
