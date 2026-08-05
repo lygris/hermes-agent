@@ -19,6 +19,9 @@ jobs:
           cache: npm
           cache-dependency-path: website/package-lock.json
 
+      - name: Use website npm engine
+        run: npm install -g npm@11.17.0
+
       - name: Install website dependencies
         uses: ./.github/actions/retry
         with:

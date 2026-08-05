@@ -30,19 +30,10 @@ import logging
 import re
 import inspect
 import threading
-import time
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from typing import Any, Callable, Dict, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.memory_provider import MemoryProvider
-from agent.memory_observability import (
-    ProviderPrefetchReport,
-    dedupe_against_references,
-    deterministic_truncate,
-    estimate_tokens_from_chars,
-    provenance_score,
-    stale_conflict_score,
-)
 from agent.skill_commands import extract_user_instruction_from_skill_message
 from tools.registry import tool_error
 
@@ -53,9 +44,7 @@ logger = logging.getLogger(__name__)
 # teardown indefinitely — the worker threads are daemon, so anything still
 # running past this window dies with the interpreter.
 _SYNC_DRAIN_TIMEOUT_S = 5.0
-_EXTERNAL_PREFETCH_TIMEOUT_S = 0.5
-_DEFAULT_AUTO_INJECT_TOTAL_MAX_CHARS = 3000
-_DEFAULT_AUTO_INJECT_PROVIDER_MAX_CHARS = 2000
+_EXTERNAL_PREFETCH_TIMEOUT_S = 8.0
 
 
 def normalize_tool_schema(schema: Any) -> Optional[Dict[str, Any]]:
@@ -372,54 +361,6 @@ def build_memory_context_block(raw_context: str) -> str:
     )
 
 
-def _coerce_positive_int(value: Any, default: int) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return parsed if parsed > 0 else default
-
-
-def _load_auto_injection_limits() -> tuple[int, int]:
-    """Resolve hard auto-injection caps from config.yaml.
-
-    Invalid or missing config falls back to conservative pilot defaults. These
-    caps apply only to automatic provider context; explicit memory tools can
-    still retrieve deeper results on demand.
-    """
-    total = _DEFAULT_AUTO_INJECT_TOTAL_MAX_CHARS
-    provider = _DEFAULT_AUTO_INJECT_PROVIDER_MAX_CHARS
-    try:
-        from hermes_cli.config import load_config
-
-        mem_cfg = (load_config() or {}).get("memory", {}) or {}
-        total = _coerce_positive_int(
-            mem_cfg.get("auto_injection_max_chars", total), total
-        )
-        provider = _coerce_positive_int(
-            mem_cfg.get("auto_injection_provider_max_chars", provider), provider
-        )
-    except Exception:
-        pass
-    provider = min(provider, total)
-    return total, provider
-
-
-def _load_auto_injection_prefetch_timeout() -> float:
-    try:
-        from hermes_cli.config import load_config
-
-        mem_cfg = (load_config() or {}).get("memory", {}) or {}
-        raw = mem_cfg.get("auto_injection_prefetch_timeout_seconds")
-        if raw is not None:
-            parsed = float(raw)
-            if parsed > 0:
-                return parsed
-    except Exception:
-        pass
-    return _EXTERNAL_PREFETCH_TIMEOUT_S
-
-
 class MemoryManager:
     """Orchestrates the built-in provider plus at most one external provider.
 
@@ -427,18 +368,12 @@ class MemoryManager:
     provider is allowed.  Failures in one provider never block the other.
     """
 
-    def __init__(
-        self,
-        *,
-        external_prefetch_timeout: Optional[float] = None,
-        auto_injection_max_chars: Optional[int] = None,
-        auto_injection_provider_max_chars: Optional[int] = None,
-    ) -> None:
+    def __init__(self, *, external_prefetch_timeout: Optional[float] = None) -> None:
         self._providers: List[MemoryProvider] = []
         self._tool_to_provider: Dict[str, MemoryProvider] = {}
         self._has_external: bool = False  # True once a non-builtin provider is added
         self._external_prefetch_timeout = (
-            _load_auto_injection_prefetch_timeout()
+            _EXTERNAL_PREFETCH_TIMEOUT_S
             if external_prefetch_timeout is None
             else float(external_prefetch_timeout)
         )
@@ -463,16 +398,6 @@ class MemoryManager:
             "abandoned_prefetches": 0,
             "active_tasks": 0,
         }
-        default_total, default_provider = _load_auto_injection_limits()
-        self._auto_injection_max_chars = _coerce_positive_int(
-            auto_injection_max_chars, default_total
-        )
-        self._auto_injection_provider_max_chars = min(
-            _coerce_positive_int(auto_injection_provider_max_chars, default_provider),
-            self._auto_injection_max_chars,
-        )
-        self._last_prefetch_reports: List[ProviderPrefetchReport] = []
-        self._last_prefetch_joined_chars = 0
 
     # -- Registration --------------------------------------------------------
 
@@ -597,89 +522,33 @@ class MemoryManager:
         """
         return extract_user_instruction_from_skill_message(text)
 
-    def prefetch_all(
-        self,
-        query: str,
-        *,
-        session_id: str = "",
-        dedupe_references: Optional[Sequence[str]] = None,
-    ) -> str:
-        """Collect bounded prefetch context from all providers.
+    def prefetch_all(self, query: str, *, session_id: str = "") -> str:
+        """Collect prefetch context from all providers.
 
-        Returns merged context text labeled by provider. Empty providers are
-        skipped. Failures in one provider don't block others. Automatic context
-        is hard-capped here so no provider can bypass the injection budget;
-        explicit provider tools remain available for deeper lookup.
+        Returns merged context text labeled by provider. Empty providers
+        are skipped. Failures in one provider don't block others.
         """
         clean_query = self._strip_skill_scaffolding(query)
-        self._last_prefetch_reports = []
-        self._last_prefetch_joined_chars = 0
         if not clean_query:
             return ""
         parts = []
-        remaining = self._auto_injection_max_chars
         for provider in self._providers:
-            separator_chars = 2 if parts else 0  # final join inserts "\n\n"
-            if remaining <= separator_chars:
-                self._last_prefetch_reports.append(
-                    ProviderPrefetchReport(
-                        provider=provider.name,
-                        status="skipped_cap_exhausted",
-                    )
-                )
-                continue
             try:
-                result, report = self._prefetch_provider(
-                    provider,
-                    clean_query,
-                    session_id=session_id,
-                    dedupe_references=dedupe_references,
-                    char_limit=min(
-                        remaining - separator_chars,
-                        self._auto_injection_provider_max_chars,
-                    ),
-                )
-                self._last_prefetch_reports.append(report)
+                result = self._prefetch_provider(provider, clean_query, session_id=session_id)
                 if result and result.strip():
                     parts.append(result)
-                    remaining -= separator_chars + len(result)
             except Exception as e:
-                self._last_prefetch_reports.append(
-                    ProviderPrefetchReport(
-                        provider=provider.name,
-                        status="error",
-                        error_count=1,
-                        failure_open=True,
-                    )
-                )
                 logger.debug(
                     "Memory provider '%s' prefetch failed (non-fatal): %s",
                     provider.name, e,
                 )
-        joined = "\n\n".join(parts)
-        self._last_prefetch_joined_chars = len(joined)
-        return joined
+        return "\n\n".join(parts)
 
     def _prefetch_provider(
-        self,
-        provider: MemoryProvider,
-        query: str,
-        *,
-        session_id: str = "",
-        dedupe_references: Optional[Sequence[str]] = None,
-        char_limit: int,
-    ) -> tuple[str, ProviderPrefetchReport]:
-        start = time.monotonic()
+        self, provider: MemoryProvider, query: str, *, session_id: str = ""
+    ) -> str:
         if provider.name == "builtin":
-            result = provider.prefetch(query, session_id=session_id) or ""
-            return self._shape_prefetch_result(
-                provider.name,
-                result,
-                latency_ms=int((time.monotonic() - start) * 1000),
-                dedupe_references=dedupe_references,
-                char_limit=char_limit,
-                status="ok" if result.strip() else "empty",
-            )
+            return provider.prefetch(query, session_id=session_id)
 
         result_box: Dict[str, str] = {}
         error_box: Dict[str, Exception] = {}
@@ -703,12 +572,7 @@ class MemoryManager:
                         "Memory provider '%s' prefetch is still running; skipping this turn",
                         provider.name,
                     )
-                    return "", ProviderPrefetchReport(
-                        provider=provider.name,
-                        status="skipped_inflight",
-                        latency_ms=int((time.monotonic() - start) * 1000),
-                        failure_open=True,
-                    )
+                    return ""
                 self._external_prefetch_threads.pop(provider.name, None)
             self._external_prefetch_threads[provider.name] = thread
             thread.start()
@@ -721,86 +585,14 @@ class MemoryManager:
                 provider.name,
                 self._external_prefetch_timeout,
             )
-            return "", ProviderPrefetchReport(
-                provider=provider.name,
-                status="timeout",
-                latency_ms=int((time.monotonic() - start) * 1000),
-                api_call_count=1,
-                timeout_count=1,
-                failure_open=True,
-            )
+            return ""
 
         with self._external_prefetch_lock:
             if self._external_prefetch_threads.get(provider.name) is thread:
                 self._external_prefetch_threads.pop(provider.name, None)
         if error_box:
             raise error_box["value"]
-        result = result_box.get("value", "")
-        return self._shape_prefetch_result(
-            provider.name,
-            result,
-            latency_ms=int((time.monotonic() - start) * 1000),
-            dedupe_references=dedupe_references,
-            char_limit=char_limit,
-            status="ok" if result.strip() else "empty",
-            api_call_count=1,
-        )
-
-    def _shape_prefetch_result(
-        self,
-        provider_name: str,
-        text: str,
-        *,
-        latency_ms: int,
-        dedupe_references: Optional[Sequence[str]],
-        char_limit: int,
-        status: str,
-        api_call_count: int = 0,
-    ) -> tuple[str, ProviderPrefetchReport]:
-        raw = text or ""
-        clean = sanitize_context(raw)
-        deduped, dropped_chars, dropped_lines = dedupe_against_references(
-            clean, dedupe_references
-        )
-        bounded, truncated = deterministic_truncate(deduped, char_limit)
-        report = ProviderPrefetchReport(
-            provider=provider_name,
-            status="truncated" if truncated and status == "ok" else status,
-            raw_chars=len(raw),
-            sanitized_chars=len(clean),
-            deduped_chars=len(deduped),
-            injected_chars=len(bounded),
-            estimated_tokens=estimate_tokens_from_chars(len(bounded)),
-            latency_ms=latency_ms,
-            api_call_count=api_call_count,
-            dedupe_dropped_chars=dropped_chars,
-            dedupe_dropped_lines=dropped_lines,
-            truncated=truncated,
-            failure_open=False,
-            provenance_score=provenance_score(bounded),
-            stale_conflict_score=stale_conflict_score(bounded),
-        )
-        return bounded, report
-
-    def last_prefetch_reports(self) -> List[Dict[str, Any]]:
-        """Return sanitized metrics for the most recent auto prefetch pass."""
-        return [r.as_sanitized_dict() for r in self._last_prefetch_reports]
-
-    def auto_injection_limits(self) -> Dict[str, int]:
-        """Return configured automatic memory injection caps."""
-        return {
-            "total_max_chars": self._auto_injection_max_chars,
-            "provider_max_chars": self._auto_injection_provider_max_chars,
-        }
-
-    def last_prefetch_totals(self) -> Dict[str, Any]:
-        injected = self._last_prefetch_joined_chars
-        return {
-            "injected_chars": injected,
-            "estimated_tokens": estimate_tokens_from_chars(injected),
-            "provider_reports": self.last_prefetch_reports(),
-            **self.auto_injection_limits(),
-        }
+        return result_box.get("value", "")
 
     def queue_prefetch_all(self, query: str, *, session_id: str = "") -> None:
         """Queue background prefetch on all providers for the next turn.

@@ -1,6 +1,7 @@
 import './e2e/fix-electron-tracing'
 
 import { defineConfig, type ReporterDescription } from '@playwright/test'
+import { readPlaywrightWorkers } from './scripts/read-playwright-workers'
 
 /**
  * Visual regression testing config.
@@ -34,7 +35,7 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   /* Each test gets its own worker so the Electron process is fully isolated. */
   fullyParallel: false,
-  workers: process.env.CI ? Number(process.env.PLAYWRIGHT_WORKERS ?? 2) : undefined,
+  workers: readPlaywrightWorkers(),
   reporter: reporters,
   use: {
     screenshot: 'on',

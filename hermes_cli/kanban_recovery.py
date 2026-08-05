@@ -519,7 +519,7 @@ def _terminalize_pr_card(
         task_id=row["id"],
         action=action_name,
         reason=summary,
-        applied=not dry_run,
+        applied=False,
         metadata={
             "github_pr": pr_id,
             "merged": merged,
@@ -531,9 +531,12 @@ def _terminalize_pr_card(
     if dry_run:
         return
     if merged:
-        kb.complete_task(conn, row["id"], summary=summary, metadata=action.metadata)
+        changed = kb.complete_task(conn, row["id"], summary=summary, metadata=action.metadata)
     else:
-        kb.supersede_task(conn, row["id"], reason=summary, metadata=action.metadata)
+        changed = kb.supersede_task(conn, row["id"], reason=summary, metadata=action.metadata)
+    action.applied = bool(changed)
+    if not changed:
+        action.metadata["mutation_failed"] = True
 
 
 def _predict_builtin_recovery(conn, report: RecoveryReport, *, now: int, stale_timeout_seconds: int) -> None:

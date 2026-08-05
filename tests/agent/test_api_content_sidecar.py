@@ -48,28 +48,8 @@ class TestComposeUserApiContent:
         fenced = build_memory_context_block("likes tea")
         assert out == "hello" + "\n\n" + fenced + "\n\n" + "PLUGIN-CTX"
 
-    def test_composed_memory_context_respects_global_cap_from_manager(self):
-        from agent.memory_manager import MemoryManager
-        from tests.agent.test_memory_provider import FakeMemoryProvider
-
-        mgr = MemoryManager(
-            auto_injection_max_chars=120,
-            auto_injection_provider_max_chars=120,
-        )
-        p = FakeMemoryProvider("builtin")
-        p._prefetch_result = "x" * 1000
-        mgr.add_provider(p)
-
-        bounded = mgr.prefetch_all("query")
-        out = compose_user_api_content("hello", bounded, "")
-
-        assert bounded is not None
-        assert len(bounded) <= 120
-        assert out is not None
-        assert len(out) <= len("hello\n\n") + len(build_memory_context_block(bounded))
 
 
-# ---------------------------------------------------------------------------
 
 # ---------------------------------------------------------------------------
 # SessionDB: schema, round-trip, verbatim replay

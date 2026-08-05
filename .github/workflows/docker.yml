@@ -31,7 +31,9 @@ jobs:
   # so it must remain secret-free. Publishing happens in the separate,
   # protected publish job after these tests pass.
   build:
-    if: github.repository == 'NousResearch/hermes-agent'
+    # Reusable PR CI must produce an image-build proof in downstream forks too.
+    # Keep this secret-free and only restrict publish/manifest jobs to upstream.
+    if: github.event_name == 'pull_request' || github.repository == 'NousResearch/hermes-agent'
     strategy:
       fail-fast: false
       matrix:

@@ -41,6 +41,7 @@ from agent.conversation_compression import (
 from agent.context_engine import automatic_compaction_status_message
 from agent.iteration_budget import IterationBudget
 from agent.memory_manager import build_memory_context_block
+from agent.memory_provider import is_trivial_prompt
 from agent.model_metadata import (
     estimate_messages_tokens_rough,
     estimate_request_tokens_rough,
@@ -1152,40 +1153,17 @@ def build_turn_context(
             pass
 
     # External memory provider: prefetch once before the tool loop.
+    #
+    # Skip prefetch on trivial prompts (greetings, acknowledgements) to
+    # prevent memory-context injection on turns that carry no semantic signal.
     ext_prefetch_cache = ""
     if agent._memory_manager:
         try:
             _query = original_user_message if isinstance(original_user_message, str) else ""
-            _dedupe_refs: list[str] = []
-            _store = getattr(agent, "_memory_store", None)
-            if _store is not None:
-                try:
-                    if getattr(agent, "_memory_enabled", False):
-                        _block = _store.format_for_system_prompt("memory") or ""
-                        if _block:
-                            _dedupe_refs.append(_block)
-                    if getattr(agent, "_user_profile_enabled", False):
-                        _block = _store.format_for_system_prompt("user") or ""
-                        if _block:
-                            _dedupe_refs.append(_block)
-                except Exception:
-                    pass
-            if plugin_user_context:
-                _dedupe_refs.append(plugin_user_context)
-            ext_prefetch_cache = agent._memory_manager.prefetch_all(
-                _query,
-                session_id=getattr(agent, "session_id", "") or "",
-                dedupe_references=_dedupe_refs,
-            ) or ""
+            if not is_trivial_prompt(_query):
+                ext_prefetch_cache = agent._memory_manager.prefetch_all(_query) or ""
         except Exception:
             pass
-
-    try:
-        agent._last_memory_auto_injection = (
-            agent._memory_manager.last_prefetch_totals() if agent._memory_manager else {}
-        )
-    except Exception:
-        agent._last_memory_auto_injection = {}
 
     # ── api_content sidecar: persist what you send ──
     # The prefetch/plugin context above is injected into the API copy of this

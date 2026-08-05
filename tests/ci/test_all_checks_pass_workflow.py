@@ -28,6 +28,22 @@ def _evaluate_script() -> str:
     return textwrap.dedent(match.group("script"))
 
 
+def _all_checks_needs() -> list[str]:
+    workflow = WORKFLOW.read_text(encoding="utf-8")
+    match = re.search(
+        r"  all-checks-pass:\n"
+        r".*?    needs:\n(?P<needs>.*?)\n    if: always\(\)",
+        workflow,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "all-checks-pass needs block is missing"
+    return [
+        line.strip()[2:].strip()
+        for line in match.group("needs").splitlines()
+        if line.strip().startswith("- ")
+    ]
+
+
 def _run_evaluator(tmp_path: Path, result: str) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["NEEDS"] = json.dumps({"tests": {"result": result}})
@@ -59,3 +75,7 @@ def test_required_check_aggregate_rejects_non_success_terminal_results(
     completed = _run_evaluator(tmp_path, result)
     assert completed.returncode != 0
     assert f"tests={result}" in completed.stdout
+
+
+def test_required_check_aggregate_depends_on_docker_image_proof() -> None:
+    assert "docker" in _all_checks_needs()

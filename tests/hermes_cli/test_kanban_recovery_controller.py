@@ -172,6 +172,38 @@ def test_source_only_merged_pr_terminalizes_only_with_exact_metadata(recovery_ho
         assert latest.metadata["merged"] is True
 
 
+def test_source_only_merged_pr_terminalizes_review_task(recovery_home: Path) -> None:
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="source card", assignee="author")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))
+        kr.set_task_recovery_metadata(conn, tid, {
+            "version": 1,
+            "source_only": True,
+            "allowed_actions": ["terminalize_pr_closed"],
+            "github_pr": {
+                "owner": "Nesseth-Inc",
+                "repo": "hermes-agent",
+                "number": 12,
+                "head_sha": "abc123",
+            },
+        })
+
+        report = kr.reconcile_recovery(
+            conn,
+            dry_run=False,
+            github_client=lambda *_: _pr(state="closed", merged=True),
+        )
+
+        assert [a.action for a in report.actions] == ["complete_merged_pr"]
+        assert report.actions[0].applied is True
+        assert "mutation_failed" not in report.actions[0].metadata
+        assert kb.get_task(conn, tid).status == "done"
+        latest = kb.latest_run(conn, tid)
+        assert latest is not None
+        assert latest.metadata["merged"] is True
+
+
 def test_source_only_closed_unmerged_supersedes(recovery_home: Path) -> None:
     with kb.connect() as conn:
         tid = kb.create_task(conn, title="source card", assignee="author")

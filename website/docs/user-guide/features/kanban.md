@@ -228,72 +228,6 @@ kanban:
   dispatch_interval_seconds: 60    # default
 ```
 
-### Worker concurrency caps
-
-The dispatcher supports four compatible cap layers. More specific caps win:
-
-1. `kanban.max_in_progress_pools` — aggregate cap across a named pool of profiles that share a scarce backend, counted across all non-archived boards.
-2. `kanban.max_in_progress_by_profile` — per-profile mapping.
-3. `kanban.max_in_progress_per_profile` — legacy scalar fallback for every profile.
-4. `kanban.max_in_progress` / `kanban.max_spawn` — board-wide caps for normal ready and review dispatch.
-
-Example policy for a deployment where all local profiles share one GPU endpoint, while `copilot-work` may run up to three concurrent workers:
-
-```yaml
-kanban:
-  max_in_progress: 4
-  max_in_progress_per_profile: 1   # backward-compatible default fallback
-  max_in_progress_by_profile:
-    copilot-work: 3
-  max_in_progress_pools:
-    local-gpu:
-      profiles:
-        - local-work
-        - local-research
-        - local-infra
-        - local-esphome
-        - local-containers
-        - local-unraid
-      max_in_progress: 1
-    copilot:
-      profiles:
-        - copilot-work
-      max_in_progress: 3
-```
-
-Unknown profiles, invalid cap values, and duplicate pool membership are ignored with dispatcher diagnostics instead of blocking unrelated work. A task deferred by a profile or pool cap stays `ready` and is retried on the next dispatcher tick. Pool counts include running workers on every non-archived board and pool-cap dispatch ticks share a global lock so two boards cannot race into the same scarce backend. Completed, crashed, timed-out, and reclaimed tasks on the active board no longer consume cap capacity because the dispatcher reclaims them before computing running counts.
-
-Related delegated-child fan-out is controlled separately by each profile's existing `delegation.max_concurrent_children`. For the one-local-GPU policy, set the local profiles to `delegation.max_concurrent_children: 1`; `copilot-work` can keep a bounded higher value.
-
-### Bounded automatic recovery controller
-
-`kanban.recovery_enabled` is **false by default**. When enabled, the gateway-embedded dispatcher runs a narrow recovery pass before spawning workers. The pass may only reclaim/retry/promote deterministic queue state, apply bounded retry backoff, materialize one independent reviewer for an explicitly declared exact open GitHub PR, or terminalize a source-only card after exact GitHub readback proves its declared PR head is merged or closed. It never merges, deploys, restarts Hermes, mutates credentials/permissions, deletes branches/worktrees/data, actuates devices, approves spending, or infers authority from task prose, labels, or comments.
-
-PR/reviewer recovery requires explicit typed JSON in `tasks.recovery_metadata`; ordinary PR URLs in comments are diagnostics only. Use the CLI to set or clear that metadata:
-
-```bash
-hermes kanban recovery-metadata t_abcd --set '{"version":1,"allowed_actions":["materialize_reviewer"],"github_pr":{"owner":"Nesseth-Inc","repo":"hermes-agent","number":123,"head_sha":"abc123"},"checks":{"require_passed":true},"review":{"required":true,"reviewer_assignee":"local-work","require_independent":true}}'
-hermes kanban recovery-metadata t_abcd --clear
-```
-
-Operators should dry-run first:
-
-```bash
-hermes kanban reconcile-recovery --json
-```
-
-Then enable only after reviewing the report:
-
-```yaml
-kanban:
-  recovery_enabled: true
-  recovery_reconcile_limit: 100
-  recovery_retry_backoff_base_seconds: 60
-  recovery_retry_backoff_max_seconds: 900
-```
-
-Rollback is `recovery_enabled: false` plus a gateway restart. See `docs/kanban-recovery-rollout-packet.md` for the rollout/canary packet.
-
 Override the config flag at runtime via `HERMES_KANBAN_DISPATCH_IN_GATEWAY=0`
 for debugging. Standard gateway supervision applies: run `hermes gateway
 start` directly, or wire the gateway up as a systemd user unit (see the
@@ -1085,11 +1019,7 @@ Every transition appends a row to `task_events`. Each row carries an optional `r
 | `crashed` | `{pid, claimer}` | Worker PID no longer alive but TTL hadn't expired yet. |
 | `timed_out` | `{pid, elapsed_seconds, limit_seconds, sigkill}` | `max_runtime_seconds` exceeded; dispatcher SIGTERM'd (then SIGKILL'd after 5 s grace) and re-queued. |
 | `stale` | `{elapsed_seconds, last_heartbeat_at, heartbeat_age_seconds, timeout_seconds, pid, terminated}` | Task ran longer than `kanban.dispatch_stale_timeout_seconds` (default 4 h) AND no `kanban_heartbeat` arrived in the last hour. Dispatcher SIGTERM'd the host-local worker (if any), reset the task to `ready` for re-dispatch. Does NOT tick the failure counter (stale is dispatcher-side absence detection, not a worker fault). Workers running long operations should call `kanban_heartbeat` at least once an hour to avoid this. |
-| `respawn_guarded` | `{reason, not_before?}` | Dispatcher refused to re-spawn this ready task this tick. Reasons: `blocker_auth` (last failure was a quota/auth/429 error — wait for the rate window to reset), `recent_success` (a completed run happened in the last hour — wait for review before re-running), `active_pr` (a GitHub PR URL appears in a recent comment — a prior worker already opened a PR), or `recovery_backoff` (the bounded recovery controller set `tasks.recovery_not_before` after a failed attempt). The task stays in `ready`; the next tick gets another chance to spawn. If the underlying condition persists, the normal `consecutive_failures` circuit breaker will auto-block via `gave_up` after `failure_limit` failures. |
-| `recovery_metadata_updated` | `{actor, cleared, at, version}` | A human/operator set or cleared explicit typed recovery metadata for a task. This is the only authority source for PR readback/reviewer materialization/terminalization recovery. |
-| `recovery_backoff` | `{failures, delay_seconds, not_before, latest_outcome}` | Recovery deferred a ready retry until a bounded backoff timestamp. |
-| `recovery_reviewer_materialized` | `{reviewer_assignee, github_pr, review_task_id}` | Recovery created exactly one idempotent independent reviewer task for declared exact PR metadata. |
-| `recovery_ambiguous` | `{reason, metadata}` | Recovery failed closed on missing/mismatched/unsafe typed metadata and left a concise diagnostic instead of broadening authority. |
+| `respawn_guarded` | `{reason}` | Dispatcher refused to re-spawn this ready task this tick. Reasons: `blocker_auth` (last failure was a quota/auth/429 error — wait for the rate window to reset), `recent_success` (a completed run happened in the last hour — wait for review before re-running), `active_pr` (a GitHub PR URL appears in a recent comment — a prior worker already opened a PR). The task stays in `ready`; the next tick gets another chance to spawn. If the underlying condition persists, the normal `consecutive_failures` circuit breaker will auto-block via `gave_up` after `failure_limit` failures. |
 | `spawn_failed` | `{error, failures}` | One spawn attempt failed (missing PATH, workspace unmountable, …). Counter increments; task returns to `ready` for retry. |
 | `protocol_violation` | `{pid, claimer, exit_code, protocol_violation}` | Worker exited successfully while the task was still `running`, usually because it answered without calling `kanban_complete` or `kanban_block`. Emitted on every violation (the payload's `protocol_violation: true` marker is copied into the run metadata and feeds the violation-only retry budget). Below the budget — up to `_PROTOCOL_VIOLATION_FAILURE_LIMIT` (default 3) *consecutive* violations, per-task `max_retries` overriding — the task simply returns to `ready` for another attempt; when the streak reaches the bound the dispatcher also emits `gave_up` and auto-blocks. |
 | `gave_up` | `{failures, effective_limit, limit_source, error}` | Circuit breaker fired after N consecutive non-successful attempts. Task auto-blocks with the last error. The effective limit resolves as task `max_retries`, then dispatcher `failure_limit` / `kanban.failure_limit`, then the built-in default. |

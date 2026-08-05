@@ -110,7 +110,6 @@ class TestMemoryManagerStripsScaffolding:
         result = mgr.prefetch_all(_BARE_SKILL_TURN)
         assert result == ""
         assert provider.prefetched == []
-        assert mgr.last_prefetch_totals()["injected_chars"] == 0
 
     def test_queue_prefetch_all_strips_bundle(self):
         mgr, provider = _manager_with_recorder()
