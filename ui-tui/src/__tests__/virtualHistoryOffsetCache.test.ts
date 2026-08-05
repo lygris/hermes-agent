@@ -536,16 +536,18 @@ describe('useVirtualHistory offset cache reuse', () => {
       scroll.scrollTo(5)
       await delay(20)
       const adjustScrollTop = vi.spyOn(scroll, 'adjustScrollTop')
-      const ref = expose.current!.virtualHistory.measureRef(items[0]!.key)
+      const ref = expose.current!.virtualHistory.measureRef(items[1]!.key)
 
-      ref({ yogaNode: { getComputedHeight: () => 2 } })
+      ref({ yogaNode: { getComputedHeight: () => 3 } })
       ref(null)
 
       expect(adjustScrollTop).toHaveBeenCalledOnce()
       expect(adjustScrollTop).toHaveBeenCalledWith(1)
       expect(scroll.getScrollTop()).toBe(6)
       expect(scroll.isSticky()).toBe(false)
-      expect(expose.current!.virtualHistory.offsets[1]).toBe(2)
+      instance.rerender(React.createElement(Harness, { expose, initialHeights, items }))
+      await delay(20)
+      expect(expose.current!.virtualHistory.offsets[2]).toBe(5)
     } finally {
       instance.unmount()
       instance.cleanup()
