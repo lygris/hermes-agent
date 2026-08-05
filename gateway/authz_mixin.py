@@ -400,11 +400,13 @@ class GatewayAuthorizationMixin:
         # Most inbound message paths already enter ``_profile_runtime_scope``
         # before reaching this method, but restored/busy/session-maintenance
         # paths can re-check authorization later with only ``source.profile`` as
-        # routing evidence.  If we let those unscoped calls continue,
-        # ``_platform_gate_env`` falls back to process-global os.environ and a
-        # secondary profile can inherit the primary profile's allowlist.  Scope
-        # the authorization check at the choke point so sibling auth paths stay
-        # isolated instead of fixing one call site at a time.
+        # routing evidence.  Shared/default adapters can also receive a routed
+        # secondary source while an existing default profile scope is installed.
+        # If either case continues under the wrong scope, ``_platform_gate_env``
+        # reads the process/default profile gates and a secondary profile can
+        # inherit the primary allowlist.  Scope the authorization check at the
+        # choke point so sibling auth paths stay isolated instead of fixing one
+        # call site at a time.
         try:
             from agent.secret_scope import (
                 current_secret_scope,
@@ -415,7 +417,7 @@ class GatewayAuthorizationMixin:
         except Exception:
             logger.debug("Multiplex auth scope setup skipped", exc_info=True)
         else:
-            if is_multiplex_active() and current_secret_scope() is None:
+            if is_multiplex_active():
                 resolver = getattr(self, "_resolve_profile_home_for_source", None)
                 if callable(resolver):
                     profile_home = None
@@ -425,19 +427,27 @@ class GatewayAuthorizationMixin:
                         logger.debug("Multiplex auth profile resolution failed", exc_info=True)
                     if profile_home is not None:
                         from pathlib import Path
+                        from hermes_constants import get_hermes_home_override
                         from gateway.run import _profile_runtime_scope
 
-                        with _profile_runtime_scope(Path(str(profile_home))):
-                            return self._is_user_authorized(source)
+                        target_home = Path(str(profile_home))
+                        current_home = get_hermes_home_override()
+                        current_path = Path(current_home) if current_home else None
+                        if current_secret_scope() is None or (
+                            current_path is not None and current_path != target_home
+                        ):
+                            with _profile_runtime_scope(target_home):
+                                return self._is_user_authorized(source)
                 # Partial test runners or non-standard callers may not carry
                 # the profile-home resolver.  Still fail closed for platform
                 # gates by installing an empty authoritative scope rather than
                 # borrowing process-global allowlists.
-                token = set_secret_scope({})
-                try:
-                    return self._is_user_authorized(source)
-                finally:
-                    reset_secret_scope(token)
+                if current_secret_scope() is None:
+                    token = set_secret_scope({})
+                    try:
+                        return self._is_user_authorized(source)
+                    finally:
+                        reset_secret_scope(token)
 
         # Home Assistant events are system-generated (state changes), not
         # user-initiated messages.  The HASS_TOKEN already authenticates the

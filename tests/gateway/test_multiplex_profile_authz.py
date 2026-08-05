@@ -223,7 +223,7 @@ def _make_busy_discord_runner(monkeypatch, tmp_path):
     runner._busy_ack_ts = {}
     runner.hooks = MagicMock()
     runner.hooks.emit = AsyncMock()
-    runner._resolve_profile_home_for_source = lambda _source: tmp_path
+    runner._resolve_profile_home_for_source = lambda source: tmp_path
     return runner
 
 
@@ -287,7 +287,7 @@ def _make_auto_resume_discord_runner(monkeypatch, tmp_path):
     runner._sessions = {}
     runner._background_tasks = set()
     runner._startup_restore_in_progress = False
-    runner._resolve_profile_home_for_source = lambda _source: tmp_path
+    runner._resolve_profile_home_for_source = lambda source: tmp_path
     runner._restart_loop_guard_config = lambda: (999, 60)
     runner._run_startup_resume_event = AsyncMock()
     runner._persist_active_agents = MagicMock()
@@ -345,3 +345,51 @@ async def test_auto_resume_auth_honors_secondary_profile_allowlist(monkeypatch, 
     assert runner._schedule_resume_pending_sessions() == 1
     await asyncio.sleep(0)
     assert runner._run_startup_resume_event.await_count == 1
+
+
+def test_routed_secondary_auth_does_not_inherit_existing_default_scope(
+    monkeypatch, tmp_path
+):
+    """A routed secondary source must not authorize under an existing default scope."""
+    from gateway.run import _profile_runtime_scope
+
+    runner = _make_discord_runner(monkeypatch)
+    default_home = tmp_path / "default"
+    coder_home = tmp_path / "profiles" / "coder"
+    default_home.mkdir(parents=True)
+    coder_home.mkdir(parents=True)
+    (default_home / ".env").write_text(
+        "DISCORD_ALLOWED_USERS=user-1\n",
+        encoding="utf-8",
+    )
+    runner._resolve_profile_home_for_source = lambda source: coder_home
+    ss.set_multiplex_active(True)
+
+    with _profile_runtime_scope(default_home):
+        assert runner._is_user_authorized(_discord_dm_source(profile="coder")) is False
+
+
+def test_routed_secondary_auth_uses_its_own_scope_when_default_scope_installed(
+    monkeypatch, tmp_path
+):
+    """A routed secondary source must re-scope and honor its own allowlist."""
+    from gateway.run import _profile_runtime_scope
+
+    runner = _make_discord_runner(monkeypatch)
+    default_home = tmp_path / "default"
+    coder_home = tmp_path / "profiles" / "coder"
+    default_home.mkdir(parents=True)
+    coder_home.mkdir(parents=True)
+    (default_home / ".env").write_text(
+        "DISCORD_ALLOWED_USERS=primary-user\n",
+        encoding="utf-8",
+    )
+    (coder_home / ".env").write_text(
+        "DISCORD_ALLOWED_USERS=user-1\n",
+        encoding="utf-8",
+    )
+    runner._resolve_profile_home_for_source = lambda source: coder_home
+    ss.set_multiplex_active(True)
+
+    with _profile_runtime_scope(default_home):
+        assert runner._is_user_authorized(_discord_dm_source(profile="coder")) is True
