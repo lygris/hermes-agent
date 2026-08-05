@@ -1225,7 +1225,14 @@ class HindsightMemoryProvider(MemoryProvider):
         means "no longer pending" and is treated as done. Transient errors
         return False so the caller keeps waiting until its deadline.
         """
-        from hindsight_client_api.exceptions import NotFoundException
+        try:
+            from importlib import import_module
+            NotFoundException = import_module(
+                "hindsight_client_api.exceptions"
+            ).NotFoundException
+        except ModuleNotFoundError:
+            class NotFoundException(Exception):
+                pass
 
         try:
             resp = self._run_hindsight_operation(

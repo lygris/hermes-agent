@@ -314,6 +314,10 @@ def detect_audio_environment() -> dict:
     if is_container():
         if has_forwarded_audio:
             notices.append("Running inside container (Docker/Podman/LXC) with host audio forwarding")
+        elif termux_capture:
+            notices.append(
+                "Running inside container-like Termux environment, but Termux:API microphone capture is available"
+            )
         else:
             warnings.append(
                 "Running inside container (Docker/Podman/LXC) -- no audio devices.\n"

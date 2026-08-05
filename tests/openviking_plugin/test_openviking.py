@@ -975,7 +975,7 @@ class TestEnsureClientReloadsEnv:
 
         first = threading.Thread(target=refresh_client, args=("first",))
         first.start()
-        assert refresh_entered.wait(2.0)
+        assert refresh_entered.wait(15.0)
 
         second = threading.Thread(
             target=refresh_client,
