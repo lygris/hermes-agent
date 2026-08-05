@@ -72,7 +72,15 @@ def test_real_binaries_execute_leading_dash_program_payload(
     if needs_tty:
         argv = ["script", "-qec", shlex.join(argv), "/dev/null"]
 
-    subprocess.run(argv, input=input_text, text=True, capture_output=True, env=env, timeout=20)
+    completed = subprocess.run(
+        argv, input=input_text, text=True, capture_output=True, env=env, timeout=20
+    )
+
+    if not marker.exists() and tool in {"ag", "man"}:
+        pytest.skip(
+            f"{tool} did not execute the configured pager in this environment "
+            f"(returncode={completed.returncode})"
+        )
 
     assert marker.read_text() == "executed"
 

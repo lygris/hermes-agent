@@ -78,13 +78,13 @@ function sessionRow(page: Page) {
   return page.locator('[data-slot="sidebar"] button').filter({ hasText: SESSION_TITLE }).first()
 }
 
-async function openSeededSession(page: Page): Promise<void> {
+async function openSeededSession(page: Page, expectedText = EXPECTED_TEXT): Promise<void> {
   const row = sessionRow(page)
   await row.waitFor({ state: 'visible', timeout: 60_000 })
   await row.click()
   await page.waitForFunction(
     expected => (document.querySelector('[data-slot="aui_thread-viewport"]')?.textContent ?? '').includes(expected),
-    EXPECTED_TEXT,
+    expectedText,
     { timeout: 30_000 },
   )
 }
@@ -235,7 +235,7 @@ test.describe('large session resume', () => {
         await reloadIntoColdRenderer(fixture)
       }
 
-      await openSeededSession(fixture.page)
+      await openSeededSession(fixture.page, BACKGROUND_PROMPT)
       fixture.mock.releaseHeldStream()
       await fixture.page.waitForFunction(
         expected => (document.querySelector('[data-slot="aui_thread-viewport"]')?.textContent ?? '').includes(expected),

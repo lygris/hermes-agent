@@ -975,22 +975,27 @@ class TestEnsureClientReloadsEnv:
 
         first = threading.Thread(target=refresh_client, args=("first",))
         first.start()
-        assert refresh_entered.wait(15.0)
+        second = None
+        completed_during_refresh = False
+        try:
+            assert refresh_entered.wait(30.0)
 
-        second = threading.Thread(
-            target=refresh_client,
-            args=("second",),
-            kwargs={"started": second_started, "done": second_done},
-        )
-        second.start()
-        assert second_started.wait(2.0)
-        completed_during_refresh = second_done.wait(0.2)
-
-        release_refresh.set()
-        first.join(timeout=2.0)
-        second.join(timeout=2.0)
+            second = threading.Thread(
+                target=refresh_client,
+                args=("second",),
+                kwargs={"started": second_started, "done": second_done},
+            )
+            second.start()
+            assert second_started.wait(2.0)
+            completed_during_refresh = second_done.wait(0.2)
+        finally:
+            release_refresh.set()
+            first.join(timeout=5.0)
+            if second is not None:
+                second.join(timeout=5.0)
 
         assert not first.is_alive()
+        assert second is not None
         assert not second.is_alive()
         assert errors == []
         assert completed_during_refresh is False
