@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from agent import secret_scope as ss
 from gateway.config import GatewayConfig, Platform, PlatformConfig
 from gateway.session import SessionSource
 
@@ -15,8 +16,18 @@ def _clear_auth_env(monkeypatch) -> None:
         "GATEWAY_ALLOWED_USERS",
         "GATEWAY_ALLOW_ALL_USERS",
         "WECOM_ALLOW_ALL_USERS",
+        "DISCORD_ALLOWED_USERS",
+        "DISCORD_ALLOW_ALL_USERS",
     ):
         monkeypatch.delenv(key, raising=False)
+    ss.set_multiplex_active(False)
+
+
+@pytest.fixture(autouse=True)
+def _reset_secret_scope():
+    ss.set_multiplex_active(False)
+    yield
+    ss.set_multiplex_active(False)
 
 
 def _make_multiplex_runner(monkeypatch):
@@ -132,3 +143,66 @@ def test_secondary_open_policy_fails_startup_guard(monkeypatch):
     assert violation is not None
     assert "wecom" in violation
     assert "open policy" in violation
+
+
+def _make_discord_runner(monkeypatch):
+    """Runner whose secondary Discord profile reaches env allowlist gates."""
+    from gateway.run import GatewayRunner
+
+    _clear_auth_env(monkeypatch)
+    runner = object.__new__(GatewayRunner)
+    runner.config = GatewayConfig(multiplex_profiles=True)
+    runner.adapters = {Platform.DISCORD: SimpleNamespace(send=AsyncMock())}
+    runner._profile_adapters = {
+        "coder": {Platform.DISCORD: SimpleNamespace(send=AsyncMock())},
+    }
+    runner.pairing_store = MagicMock()
+    runner.pairing_store.is_approved.return_value = False
+    return runner
+
+
+def _discord_dm_source(user_id="user-1", profile="coder"):
+    return SessionSource(
+        platform=Platform.DISCORD,
+        user_id=user_id,
+        chat_id="dm-chat",
+        user_name=user_id,
+        chat_type="dm",
+        profile=profile,
+    )
+
+
+def test_secondary_discord_allowlist_does_not_inherit_process_env(monkeypatch):
+    """Secondary Discord profiles must not inherit the primary env allowlist."""
+    runner = _make_discord_runner(monkeypatch)
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "user-1")
+    ss.set_multiplex_active(True)
+    tok = ss.set_secret_scope({})
+    try:
+        assert runner._is_user_authorized(_discord_dm_source()) is False
+    finally:
+        ss.reset_secret_scope(tok)
+
+
+def test_secondary_discord_scoped_allowlist_authorizes(monkeypatch):
+    """The secondary profile's own Discord allowlist still authorizes users."""
+    runner = _make_discord_runner(monkeypatch)
+    monkeypatch.setenv("DISCORD_ALLOWED_USERS", "")
+    ss.set_multiplex_active(True)
+    tok = ss.set_secret_scope({"DISCORD_ALLOWED_USERS": "user-1"})
+    try:
+        assert runner._is_user_authorized(_discord_dm_source()) is True
+    finally:
+        ss.reset_secret_scope(tok)
+
+
+def test_secondary_discord_allow_all_does_not_inherit_process_env(monkeypatch):
+    """Secondary Discord profiles must not inherit primary allow-all flags."""
+    runner = _make_discord_runner(monkeypatch)
+    monkeypatch.setenv("DISCORD_ALLOW_ALL_USERS", "true")
+    ss.set_multiplex_active(True)
+    tok = ss.set_secret_scope({})
+    try:
+        assert runner._is_user_authorized(_discord_dm_source("random-user")) is False
+    finally:
+        ss.reset_secret_scope(tok)
