@@ -1,0 +1,131 @@
+name: Hermes A2A plugin validation
+
+on:
+  pull_request:
+    paths:
+      - "plugins/platforms/a2a/**"
+      - "tests/plugins/test_a2a_plugin.py"
+      - "tests/plugins/test_a2a_phase23.py"
+      - "website/docs/user-guide/messaging/a2a.md"
+      - ".github/workflows/a2a-plugin.yml"
+  push:
+    branches: [main]
+    paths:
+      - "plugins/platforms/a2a/**"
+      - "tests/plugins/test_a2a_plugin.py"
+      - "tests/plugins/test_a2a_phase23.py"
+      - "website/docs/user-guide/messaging/a2a.md"
+      - ".github/workflows/a2a-plugin.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a2a-plugin-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: A2A plugin tests, lint, and compile
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout exact workflow head
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
+      - name: Verify checked-out SHA
+        run: |
+          set -euo pipefail
+          expected="${{ github.event.pull_request.head.sha || github.sha }}"
+          actual="$(git rev-parse HEAD)"
+          echo "expected=${expected}"
+          echo "actual=${actual}"
+          test "$actual" = "$expected"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # 9.0.0
+        with:
+          version: "0.9.28"
+          enable-cache: true
+          prune-cache: true
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+
+      - name: Install locked project test environment
+        run: uv sync --locked --python 3.11 --extra dev
+
+      - name: Install official A2A SDK interop pin
+        run: uv pip install --python .venv/bin/python a2a-sdk==1.1.2
+
+      - name: Verify official A2A SDK is importable
+        run: |
+          source .venv/bin/activate
+          python - <<'PY'
+          import importlib.metadata
+          import a2a
+          print("a2a-sdk", importlib.metadata.version("a2a-sdk"))
+          print("a2a module", a2a.__file__)
+          PY
+
+      - name: Run A2A plugin tests with addopts cleared
+        run: |
+          source .venv/bin/activate
+          python -m pytest \
+            tests/plugins/test_a2a_plugin.py \
+            tests/plugins/test_a2a_phase23.py \
+            -o addopts= \
+            -q
+        env:
+          OPENROUTER_API_KEY: ""
+          OPENAI_API_KEY: ""
+          NOUS_API_KEY: ""
+
+      - name: Ruff A2A Python sources and tests
+        run: |
+          source .venv/bin/activate
+          ruff check \
+            plugins/platforms/a2a \
+            website/docs/user-guide/messaging/a2a.md \
+            tests/plugins/test_a2a_plugin.py \
+            tests/plugins/test_a2a_phase23.py
+
+      - name: Compile A2A Python sources and tests
+        run: |
+          source .venv/bin/activate
+          python -m compileall -q -j 1 \
+            plugins/platforms/a2a \
+            tests/plugins/test_a2a_plugin.py \
+            tests/plugins/test_a2a_phase23.py
+
+      - name: Parse A2A workflow YAML
+        run: |
+          source .venv/bin/activate
+          python - <<'PY'
+          from pathlib import Path
+          import yaml
+
+          path = Path(".github/workflows/a2a-plugin.yml")
+          loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
+          assert loaded["name"] == "Hermes A2A plugin validation"
+          assert "workflow_dispatch" in loaded[True]
+          print(f"parsed {path}")
+          PY
+
+      - name: Verify no generated source changes
+        run: |
+          set -euo pipefail
+          git diff --check
+          git diff --exit-code
+          test -z "$(git status --short)"
