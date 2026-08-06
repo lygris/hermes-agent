@@ -225,6 +225,40 @@ class TestStreamingEndToEnd:
 
         asyncio.run(run())
 
+    @pytest.mark.parametrize("state, reply", [
+        (protocol.STATE_INPUT_REQUIRED, "Which repo?"),
+        (protocol.STATE_AUTH_REQUIRED, "Please authenticate GitHub"),
+    ])
+    def test_tasks_subscribe_replays_attention_state_without_waiting(self, monkeypatch, state, reply):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.setenv("A2A_REPLY_TIMEOUT", "10")
+        adapter, base = _make_live_adapter(monkeypatch)
+
+        async def run():
+            assert await adapter.connect() is True
+            rec = adapter.tasks.create("task-needs-peer", "ctx-needs-peer", "ip:127.0.0.1")
+            adapter.tasks.complete(rec["task_id"], state, reply)
+            started = time.monotonic()
+
+            payloads, events = await asyncio.to_thread(_post_sse, base + "/", {
+                "jsonrpc": "2.0", "id": "2", "method": "tasks/subscribe",
+                "params": {"taskId": rec["task_id"]},
+            })
+
+            elapsed = time.monotonic() - started
+            states = [p["statusUpdate"]["status"]["state"]
+                      for p in payloads if "statusUpdate" in p]
+            messages = [protocol.extract_text(p["statusUpdate"]["status"].get("message", {}))
+                        for p in payloads if "statusUpdate" in p]
+            assert elapsed < 1.0
+            assert states == [state]
+            assert messages == [reply]
+            assert events == []
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
     def test_tasks_subscribe_unknown_task(self, monkeypatch):
         monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
         monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)

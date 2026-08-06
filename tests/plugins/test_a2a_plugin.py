@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import socket
@@ -712,6 +713,38 @@ def _bare_adapter():
     return A2AAdapter(PlatformConfig(enabled=True))
 
 
+class _SSECapture:
+    def __init__(self):
+        self.wfile = io.BytesIO()
+        self.status = None
+        self.headers = []
+        self.close_connection = False
+        self.json_payload = None
+
+    def send_response(self, code):
+        self.status = code
+
+    def send_header(self, key, value):
+        self.headers.append((key, value))
+
+    def end_headers(self):
+        return None
+
+    def _json(self, code, payload):
+        self.status = code
+        self.json_payload = payload
+
+    def sse_payloads(self):
+        payloads = []
+        for block in self.wfile.getvalue().decode("utf-8").split("\n\n"):
+            for line in block.splitlines():
+                if not line.startswith("data: "):
+                    continue
+                obj = json.loads(line[len("data: "):])
+                payloads.append(obj.get("result", obj))
+        return payloads
+
+
 class TestReplyCapture:
     def test_send_waits_for_notify_marked_final_reply(self):
         """Interim/editable sends must not satisfy the blocked A2A RPC future."""
@@ -1359,6 +1392,86 @@ class TestInboundRoundTrip:
             assert seen["user"] == "alice"
             assert "'alice'" in seen["text"]
             assert "the-operator" not in seen["text"]
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
+    def test_same_route_task_operations_require_authenticated_peer(self, monkeypatch):
+        """Task operation auth must come from the bearer token identity, not
+        just the routed agent scope or attacker-controlled params."""
+        monkeypatch.setenv("A2A_PEER_TOKENS", "alice:tok-alice, bob:tok-bob")
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_HOST", "127.0.0.1")
+        adapter, base = _make_live_adapter(
+            monkeypatch,
+            reply_fn=lambda e: "[INPUT_REQUIRED] Which repo?",
+        )
+
+        async def run():
+            assert await adapter.connect() is True
+            task = (await asyncio.to_thread(
+                _post_json,
+                base + "/",
+                _send_body("review the code"),
+                {"Authorization": "Bearer tok-alice"},
+            ))["result"]
+            assert task["status"]["state"] == protocol.STATE_INPUT_REQUIRED
+
+            alice_get = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "2", "method": "tasks/get",
+                "params": {"taskId": task["id"]},
+            }, {"Authorization": "Bearer tok-alice"})
+            assert alice_get["result"]["id"] == task["id"]
+
+            bob_get = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "3", "method": "tasks/get",
+                "params": {"taskId": task["id"], "peer": "alice"},
+            }, {"Authorization": "Bearer tok-bob"})
+            assert bob_get["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+            bob_list = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "4", "method": "tasks/list", "params": {},
+            }, {"Authorization": "Bearer tok-bob"})
+            assert bob_list["result"]["tasks"] == []
+
+            bob_cancel = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "5", "method": "tasks/cancel",
+                "params": {"taskId": task["id"]},
+            }, {"Authorization": "Bearer tok-bob"})
+            assert bob_cancel["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+            bob_subscribe = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "6", "method": "tasks/subscribe",
+                "params": {"taskId": task["id"]},
+            }, {"Authorization": "Bearer tok-bob"})
+            assert bob_subscribe["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+            alice_push = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "7", "method": "tasks/pushNotificationConfig/create",
+                "params": {
+                    "taskId": task["id"],
+                    "pushNotificationConfig": {"url": "https://example.com/hook"},
+                },
+            }, {"Authorization": "Bearer tok-alice"})
+            assert alice_push["result"]["configId"].startswith("cfg-")
+
+            for req_id, method in enumerate((
+                "tasks/pushNotificationConfig/create",
+                "tasks/pushNotificationConfig/get",
+                "tasks/pushNotificationConfig/list",
+                "tasks/pushNotificationConfig/delete",
+            ), start=8):
+                params = {"taskId": task["id"]}
+                if method.endswith("create"):
+                    params["pushNotificationConfig"] = {"url": "https://example.com/other"}
+                denied = await asyncio.to_thread(_post_json, base + "/", {
+                    "jsonrpc": "2.0", "id": str(req_id), "method": method, "params": params,
+                }, {"Authorization": "Bearer tok-bob"})
+                assert denied["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+            current = adapter.tasks.get(task["id"], peer="alice")
+            assert current is not None
+            assert current["state"] == protocol.STATE_INPUT_REQUIRED
             await adapter.disconnect()
 
         asyncio.run(run())
@@ -2055,6 +2168,70 @@ class TestV1SpecRegressionFixes:
         assert adapter._rpc_tasks_cancel(3, {"id": "task-r", "tenant": "dev"}, agent=dev)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
         list_resp = adapter._rpc_tasks_list(4, {"tenant": "dev"}, agent=dev)
         assert list_resp["result"]["tasks"] == []
+
+    def test_root_scope_does_not_match_profile_tasks(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        root = adapter._agents[""]
+        work = adapter._agents["work"]
+        adapter.tasks.create("task-root", "ctx-root", "peer", *adapter._scope_for_agent(root))
+        adapter.tasks.complete("task-root", protocol.STATE_COMPLETED, "root reply")
+        adapter.tasks.create("task-work", "ctx-work", "peer", *adapter._scope_for_agent(work))
+        adapter.tasks.complete("task-work", protocol.STATE_COMPLETED, "work reply")
+
+        assert adapter._rpc_tasks_get(1, {"taskId": "task-root"}, agent=root)["result"]["id"] == "task-root"
+        hidden_get = adapter._rpc_tasks_get(2, {"taskId": "task-work"}, agent=root)
+        assert hidden_get["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+        root_list = adapter._rpc_tasks_list(3, {}, agent=root)["result"]["tasks"]
+        assert [task["id"] for task in root_list] == ["task-root"]
+        hidden_cancel = adapter._rpc_tasks_cancel(4, {"taskId": "task-work"}, agent=root)
+        assert hidden_cancel["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+        adapter._rpc_push_config_create(5, {
+            "taskId": "task-work", "tenant": "work",
+            "pushNotificationConfig": {"url": "https://example.com/hook"},
+        }, agent=work)
+        assert adapter._rpc_push_config_get(6, {"taskId": "task-work"}, agent=root)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        assert adapter._rpc_push_config_list(7, {"taskId": "task-work"}, agent=root)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        assert adapter._rpc_push_config_delete(8, {"taskId": "task-work"}, agent=root)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+    def test_task_operations_require_same_authenticated_peer(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"research": {"profile": "research", "tenant": "research"}}
+        }))
+        research = adapter._agents["research"]
+        adapter.tasks.create("task-peer", "ctx-peer", "peer-a", *adapter._scope_for_agent(research))
+        adapter.tasks.complete("task-peer", protocol.STATE_INPUT_REQUIRED, "Which repo?")
+
+        allowed_get = adapter._rpc_tasks_get(1, {"taskId": "task-peer"}, peer="peer-a", agent=research)
+        assert allowed_get["result"]["id"] == "task-peer"
+        denied_get = adapter._rpc_tasks_get(2, {"taskId": "task-peer"}, peer="peer-b", agent=research)
+        assert denied_get["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        denied_list = adapter._rpc_tasks_list(3, {}, peer="peer-b", agent=research)
+        assert denied_list["result"]["tasks"] == []
+        denied_cancel = adapter._rpc_tasks_cancel(4, {"taskId": "task-peer"}, peer="peer-b", agent=research)
+        assert denied_cancel["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+        allowed_create = adapter._rpc_push_config_create(5, {
+            "taskId": "task-peer",
+            "pushNotificationConfig": {"url": "https://example.com/hook"},
+        }, peer="peer-a", agent=research)
+        assert allowed_create["result"]["configId"].startswith("cfg-")
+        assert adapter._rpc_push_config_get(6, {"taskId": "task-peer"}, peer="peer-b", agent=research)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        assert adapter._rpc_push_config_list(7, {"taskId": "task-peer"}, peer="peer-b", agent=research)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        assert adapter._rpc_push_config_delete(8, {"taskId": "task-peer"}, peer="peer-b", agent=research)["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+        denied_subscribe = _SSECapture()
+        adapter._rpc_tasks_subscribe(denied_subscribe, 9, {"taskId": "task-peer"}, peer="peer-b", agent=research)
+        assert denied_subscribe.json_payload["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
 
     def test_push_config_is_tenant_scoped(self):
         from plugins.platforms.a2a.adapter import A2AAdapter

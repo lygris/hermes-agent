@@ -47,6 +47,7 @@ STATE_REJECTED = "TASK_STATE_REJECTED"
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_CANCELED, STATE_REJECTED})
 ATTENTION_STATES = frozenset({STATE_INPUT_REQUIRED, STATE_AUTH_REQUIRED})
 ORPHANABLE_STATES = frozenset({STATE_SUBMITTED, STATE_WORKING})
+ROOT_SCOPE_SENTINEL = "__a2a_root_scope__"
 
 # A2A v1.0 message roles.
 ROLE_USER = "ROLE_USER"
@@ -606,12 +607,30 @@ class TaskStore:
         self._lock = threading.Lock()
 
     @staticmethod
-    def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "") -> bool:
-        if agent_slug and rec.get("agent_slug", "") != agent_slug:
+    def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "", peer: str = "") -> bool:
+        if agent_slug == ROOT_SCOPE_SENTINEL:
+            if rec.get("agent_slug", "") or rec.get("tenant", ""):
+                return False
+        elif agent_slug and rec.get("agent_slug", "") != agent_slug:
             return False
-        if tenant and rec.get("tenant", "") != tenant:
+        if tenant == ROOT_SCOPE_SENTINEL:
+            if rec.get("tenant", ""):
+                return False
+        elif tenant and rec.get("tenant", "") != tenant:
+            return False
+        if peer and rec.get("peer", "") != peer:
             return False
         return True
+
+    @staticmethod
+    def _stored_scope_value(value: str) -> str:
+        return "" if value == ROOT_SCOPE_SENTINEL else (value or "")
+
+    def _get_scoped(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
+        rec = self._tasks.get(task_id)
+        if not rec or not self._in_scope(rec, agent_slug, tenant, peer):
+            return None
+        return rec
 
     def create(self, task_id: str, context_id: str, peer: str,
                agent_slug: str = "", tenant: str = "") -> dict:
@@ -619,8 +638,8 @@ class TaskStore:
             "task_id": task_id,
             "context_id": context_id,
             "peer": peer,
-            "agent_slug": agent_slug or "",
-            "tenant": tenant or "",
+            "agent_slug": self._stored_scope_value(agent_slug),
+            "tenant": self._stored_scope_value(tenant),
             "state": STATE_SUBMITTED,
             "reply": "",
             "created_at": time.time(),
@@ -643,11 +662,11 @@ class TaskStore:
                     rec.pop("completed_at", None)
 
     def set_push_config(self, task_id: str, url: str,
-                        agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+                        agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         """Attach a push notification config; returns the stored config or None."""
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec:
                 return None
             rec["push_url"] = url
             rec["push_config_id"] = "cfg-" + uuid.uuid4().hex[:12]
@@ -664,27 +683,29 @@ class TaskStore:
         }
 
     def get_push_config(self, task_id: str, config_id: str = "",
-                        agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+                        agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant) or not rec.get("push_url"):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec or not rec.get("push_url"):
                 return None
             if config_id and rec.get("push_config_id") != config_id:
                 return None
             return self._push_config_view(rec)
 
-    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "") -> list[dict]:
+    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[list[dict]]:
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant) or not rec.get("push_url"):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec:
+                return None
+            if not rec.get("push_url"):
                 return []
             return [self._push_config_view(rec)]
 
     def delete_push_config(self, task_id: str, config_id: str = "",
-                           agent_slug: str = "", tenant: str = "") -> bool:
+                           agent_slug: str = "", tenant: str = "", peer: str = "") -> bool:
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant) or not rec.get("push_url"):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec or not rec.get("push_url"):
                 return False
             if config_id and rec.get("push_config_id") != config_id:
                 return False
@@ -700,10 +721,10 @@ class TaskStore:
             url, rec["push_url"] = rec["push_url"], ""
             return url
 
-    def get(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[dict]:
+    def get(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec:
                 return None
             return dict(rec)
 
@@ -725,13 +746,13 @@ class TaskStore:
                 fut.set_result((state, reply))
         return out
 
-    def watch(self, task_id: str, agent_slug: str = "", tenant: str = "") -> Optional[Future]:
+    def watch(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[Future]:
         with self._lock:
-            rec = self._tasks.get(task_id)
-            if not rec or not self._in_scope(rec, agent_slug, tenant):
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec:
                 return None
             fut: Future = Future()
-            if rec["state"] in TERMINAL_STATES:
+            if rec["state"] in TERMINAL_STATES or rec["state"] in ATTENTION_STATES:
                 fut.set_result((rec["state"], rec.get("reply", "")))
             else:
                 self._watchers.setdefault(task_id, []).append(fut)
@@ -745,6 +766,7 @@ class TaskStore:
         offset: int = 0,
         agent_slug: str = "",
         tenant: str = "",
+        peer: str = "",
         with_total: bool = False,
     ):
         """Filtered task page (newest first).
@@ -755,8 +777,8 @@ class TaskStore:
         page_size = max(1, min(int(page_size or 50), 100))
         with self._lock:
             recs = [dict(r) for r in reversed(self._tasks.values())]
-        if agent_slug or tenant:
-            recs = [r for r in recs if self._in_scope(r, agent_slug, tenant)]
+        if agent_slug or tenant or peer:
+            recs = [r for r in recs if self._in_scope(r, agent_slug, tenant, peer)]
         if context_id:
             recs = [r for r in recs if r["context_id"] == context_id]
         if state:
