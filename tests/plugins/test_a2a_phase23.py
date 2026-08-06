@@ -280,6 +280,35 @@ class TestPushSigning:
         monkeypatch.setenv("A2A_BEARER_TOKEN", "bearer-as-push-secret")
         assert security.sign_push_payload({"x": 1})
 
+    def test_push_secret_file_signs_payload(self, monkeypatch, tmp_path):
+        secret_file = tmp_path / "a2a-push-secret"
+        secret_file.write_text("push-secret-from-file\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_PUSH_SECRET_FILE", str(secret_file))
+        payload = {"statusUpdate": {"taskId": "task-file"}}
+
+        sig = security.sign_push_payload(payload)
+
+        import hashlib
+        import hmac as hmac_mod
+        expected = hmac_mod.new(
+            b"push-secret-from-file",
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        assert sig == expected
+
+    def test_push_secret_falls_back_to_bearer_token_file(self, monkeypatch, tmp_path):
+        bearer_file = tmp_path / "a2a-bearer"
+        bearer_file.write_text("bearer-file-secret\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(bearer_file))
+
+        assert security.get_push_secret() == "bearer-file-secret"
+        assert security.sign_push_payload({"x": 1})
+
 
 # ═════════════════════════════════════════════════════════════════════════════
 # Anti-loop ping-pong protection

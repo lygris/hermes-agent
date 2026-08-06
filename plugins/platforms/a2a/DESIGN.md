@@ -94,13 +94,19 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
 
 ## Security (on by default)
 - **Bind safety:** no token configured (`A2A_BEARER_TOKEN` or
-  `A2A_PEER_TOKENS`) ⇒ bind `127.0.0.1` only. A token alone does not widen
+  `A2A_PEER_TOKENS`, including their `_FILE` variants) ⇒ bind `127.0.0.1` only. A token alone does not widen
   the bind; remote exposure requires token **and** explicit `A2A_HOST`.
 - **Peer identity:** `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each peer
   its own credential; the matched name is the authenticated identity used
   for rate limiting, the trust gate, message framing, and audit. A shared
   `A2A_BEARER_TOKEN` authenticates as `ip:<addr>`. Nothing in the request
   body can assert identity. Comparisons are constant-time.
+- **Secret-file handling:** `A2A_PEER_TOKENS_FILE`, `A2A_BEARER_TOKEN_FILE`,
+  and `A2A_PUSH_SECRET_FILE` support mounted production secrets. Each file must
+  be a regular UTF-8 one-line file <=64 KiB; one trailing newline is ignored.
+  Missing/unreadable files, directories, internal newlines, oversized files,
+  and inline+file ambiguity fail closed. Push signing falls back to the bearer
+  token source, including `A2A_BEARER_TOKEN_FILE`, when no push secret is set.
 - **Trust gate:** `A2A_TRUSTED_PEERS` (or config `a2a.trusted_peers`)
   optionally restricts which authenticated identities may run tasks.
 - **Injection filters:** ALL inbound text (including `/`-prefixed — remote

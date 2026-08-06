@@ -1199,7 +1199,12 @@ class A2AAdapter(BasePlatformAdapter):
         # Push payload uses the StreamResponse format (same as streaming).
         payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
 
-        signature = security.sign_push_payload(payload)
+        try:
+            signature = security.sign_push_payload(payload)
+        except security.A2ASecretFileError as e:
+            protocol.metrics.push_failed += 1
+            logger.warning("A2A: push notification for task %s not sent — invalid secret file config: %s", task_id, e)
+            return
         headers = {"Content-Type": "application/json"}
         if signature:
             headers["X-A2A-Signature"] = signature

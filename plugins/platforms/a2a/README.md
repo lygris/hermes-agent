@@ -60,6 +60,10 @@ via `tasks/get`.
 - **Per-peer tokens**: `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each
   remote agent its own credential; that authenticated name (never anything
   in the request body) drives rate limiting, trust, and audit.
+- **File-backed secrets**: set `A2A_PEER_TOKENS_FILE`,
+  `A2A_BEARER_TOKEN_FILE`, or `A2A_PUSH_SECRET_FILE` to regular one-line
+  secret files when mounting production credentials. Do not set the inline env
+  var and its `_FILE` partner together; Hermes fails closed instead of guessing.
 - Inbound text — including `/`-prefixed text — is run through
   prompt-injection filters and framed as untrusted peer input; remote peers
   cannot invoke operator slash commands.
@@ -74,7 +78,9 @@ via `tasks/get`.
 | Var | Default | Meaning |
 |---|---|---|
 | `A2A_PEER_TOKENS` | _(unset)_ | Per-peer credentials `name:token,…` (preferred). |
+| `A2A_PEER_TOKENS_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PEER_TOKENS`; mutually exclusive with inline. |
 | `A2A_BEARER_TOKEN` | _(unset)_ | Shared token; identity falls back to caller IP. |
+| `A2A_BEARER_TOKEN_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_BEARER_TOKEN`; mutually exclusive with inline. |
 | `A2A_HOST` | `127.0.0.1` | Bind host. Only widens with a token set. |
 | `A2A_PORT` | `9900` | Inbound port. |
 | `A2A_AGENT_NAME` | hostname-derived | Name on the Agent Card. |
@@ -85,6 +91,12 @@ via `tasks/get`.
 | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20). |
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply. |
 | `A2A_PUSH_SECRET` | bearer token | HMAC secret for push signing. |
+| `A2A_PUSH_SECRET_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PUSH_SECRET`; mutually exclusive with inline. Falls back to bearer token/file when unset. |
 | `A2A_ADVERTISED_TOOLSETS` | all registered | Restrict skills on the Agent Card. |
+
+Secret files must be UTF-8 regular files, no larger than 64 KiB, with exactly
+one logical line. One trailing newline from Docker/Kubernetes secret mounts is
+ignored; internal newlines, missing/unreadable files, directories, oversized
+files, and inline+file ambiguity reject auth and keep remote bind closed.
 
 See `DESIGN.md` for architecture and the requirement-tracing table.

@@ -75,6 +75,7 @@ Secure by default; every widening step is explicit:
 
 - **No token ⇒ localhost only.** The server binds `127.0.0.1`. Remote exposure requires a bearer token **and** an explicit `A2A_HOST`.
 - **Per-peer tokens** — `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each peer its own credential; the authenticated name drives rate limiting, trust, and audit.
+- **File-backed secrets** — `A2A_PEER_TOKENS_FILE`, `A2A_BEARER_TOKEN_FILE`, and `A2A_PUSH_SECRET_FILE` can point at mounted secret files so production credentials do not appear in Compose environment values.
 - **Prompt-injection filtering** — inbound text is filtered and framed as untrusted peer input. Remote peers cannot invoke operator slash commands.
 - **Outbound redaction** — credential-shaped strings (API keys, JWTs, tokens) are scrubbed from replies.
 - **Audit log** — every exchange appends to `~/.hermes/a2a_audit.jsonl`.
@@ -85,7 +86,9 @@ Secure by default; every widening step is explicit:
 | Env var | Default | Meaning |
 |---|---|---|
 | `A2A_PEER_TOKENS` | _(unset)_ | Per-peer credentials `name:token,…` (preferred) |
+| `A2A_PEER_TOKENS_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PEER_TOKENS`; mutually exclusive with inline |
 | `A2A_BEARER_TOKEN` | _(unset)_ | Shared token; identity falls back to caller IP |
+| `A2A_BEARER_TOKEN_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_BEARER_TOKEN`; mutually exclusive with inline |
 | `A2A_HOST` | `127.0.0.1` | Bind host — only widens when a token is set |
 | `A2A_PORT` | `9900` | Inbound port |
 | `A2A_AGENT_NAME` | hostname-derived | Name on the Agent Card |
@@ -96,7 +99,10 @@ Secure by default; every widening step is explicit:
 | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20) |
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply |
 | `A2A_PUSH_SECRET` | bearer token | HMAC secret for push-notification signing |
+| `A2A_PUSH_SECRET_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PUSH_SECRET`; mutually exclusive with inline. Falls back to bearer token/file when unset |
 | `A2A_ADVERTISED_TOOLSETS` | all registered | Restrict which skills appear on the Agent Card |
+
+Secret files must be UTF-8 regular files, no larger than 64 KiB, with exactly one logical line. One trailing newline from Docker/Kubernetes secret mounts is ignored. Missing/unreadable files, directories, oversized files, internal newlines, and setting both an inline env var and its `_FILE` partner fail closed: inbound auth rejects and remote bind falls back to localhost-only.
 
 Behind a reverse proxy or Kubernetes Service, set `A2A_PUBLIC_URL` (or rely on `X-Forwarded-Host`/`X-Forwarded-Proto`) so the Agent Card advertises a URL peers can actually call back.
 
@@ -117,6 +123,6 @@ curl -X POST http://your-host:9900/ \
 ## Troubleshooting
 
 - **Peers can't reach the card URL** — the card was advertising your bind address; set `A2A_PUBLIC_URL` to the externally routable URL.
-- **`401 Unauthorized`** — token mismatch; check `A2A_PEER_TOKENS`/`A2A_BEARER_TOKEN` on the server and the peer's `auth:` block.
+- **`401 Unauthorized`** — token mismatch or invalid secret-file configuration; check `A2A_PEER_TOKENS`/`A2A_BEARER_TOKEN` and their `_FILE` variants on the server plus the peer's `auth:` block.
 - **Server won't bind non-localhost** — by design: set a bearer token first, then `A2A_HOST=0.0.0.0`.
 - **Replies time out on long tasks** — raise `A2A_REPLY_TIMEOUT`, or have the caller register a push-notification config and poll `GetTask`.

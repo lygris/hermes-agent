@@ -72,6 +72,98 @@ class TestBindSafety:
         monkeypatch.setenv("A2A_HOST", "localhost")
         assert security.resolve_bind_host() == "localhost"
 
+    def test_file_backed_bearer_token_allows_explicit_remote_bind(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("secret-from-file\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+        monkeypatch.setenv("A2A_HOST", "0.0.0.0")
+
+        assert security.localhost_only() is False
+        assert security.resolve_bind_host() == "0.0.0.0"
+
+
+class TestSecretFiles:
+    def test_bearer_token_file_trims_single_trailing_newline(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("secret-from-file\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+
+        assert security.get_bearer_token() == "secret-from-file"
+        assert security.authenticate("Bearer secret-from-file", "1.2.3.4") == "ip:1.2.3.4"
+
+    def test_peer_tokens_file_parses_existing_format(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-peer-tokens"
+        token_file.write_text("alice:tok-a, bob:tok-b\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_PEER_TOKENS_FILE", str(token_file))
+
+        assert security.get_peer_tokens() == {"tok-a": "alice", "tok-b": "bob"}
+        assert security.authenticate("Bearer tok-b", "1.2.3.4") == "bob"
+
+    def test_inline_and_file_for_same_secret_fail_closed(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("file-secret\n", encoding="utf-8")
+        monkeypatch.setenv("A2A_BEARER_TOKEN", "inline-secret")
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
+    def test_missing_secret_file_fails_closed(self, monkeypatch, tmp_path):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(tmp_path / "missing"))
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
+    def test_secret_file_must_be_regular_file(self, monkeypatch, tmp_path):
+        secret_dir = tmp_path / "secret-dir"
+        secret_dir.mkdir()
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(secret_dir))
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
+    def test_unreadable_secret_file_fails_closed(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("secret\n", encoding="utf-8")
+        real_read_bytes = type(token_file).read_bytes
+
+        def unreadable(path):
+            if path == token_file:
+                raise PermissionError("denied")
+            return real_read_bytes(path)
+
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+        monkeypatch.setattr(type(token_file), "read_bytes", unreadable)
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
+    def test_secret_file_size_is_bounded(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("x" * 70000, encoding="utf-8")
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
+    def test_secret_file_internal_newline_fails_closed(self, monkeypatch, tmp_path):
+        token_file = tmp_path / "a2a-bearer"
+        token_file.write_text("first\nsecond\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(token_file))
+
+        with pytest.raises(security.A2ASecretFileError):
+            security.get_bearer_token()
+
 
 class TestPeerIdentity:
     """authenticate() maps presented credentials to identities; the body
@@ -107,6 +199,20 @@ class TestPeerIdentity:
         monkeypatch.setenv("A2A_PEER_TOKENS", "carol:tok-c")
         assert security.authenticate("Bearer tok-c", "1.1.1.1") == "carol"
         assert security.authenticate("Bearer shared-tok", "1.1.1.1") == "ip:1.1.1.1"
+
+    def test_token_comparisons_use_constant_time_digest(self, monkeypatch):
+        monkeypatch.setenv("A2A_BEARER_TOKEN", "shared-tok")
+        monkeypatch.setenv("A2A_PEER_TOKENS", "carol:tok-c")
+        calls = []
+
+        def compare_digest(left, right):
+            calls.append((left, right))
+            return left == right
+
+        monkeypatch.setattr(security.hmac, "compare_digest", compare_digest)
+
+        assert security.authenticate("Bearer shared-tok", "1.1.1.1") == "ip:1.1.1.1"
+        assert calls == [("shared-tok", "tok-c"), ("shared-tok", "shared-tok")]
 
 
 class TestTrustedPeers:
@@ -988,6 +1094,39 @@ class TestInboundRoundTrip:
             })
             assert any(t["id"] == task["id"] for t in list_resp["result"]["tasks"])
 
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
+    def test_official_a2a_sdk_send_message_interop(self, monkeypatch):
+        """Official Python a2a-sdk can resolve our card and SendMessage."""
+        pytest.importorskip("a2a")
+        from a2a import types as a2a_types
+        from a2a.client import ClientConfig, ClientFactory
+
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        adapter, base = _make_live_adapter(monkeypatch)
+
+        async def run():
+            assert await adapter.connect() is True
+            factory = ClientFactory(ClientConfig(streaming=False))
+            client = await factory.create_from_url(base)
+            req = a2a_types.SendMessageRequest()
+            req.message.message_id = "sdk-msg-1"
+            req.message.role = a2a_types.Role.ROLE_USER
+            req.message.parts.add().text = "hello from official sdk"
+
+            events = []
+            async for event in client.send_message(req):
+                events.append(event)
+
+            assert len(events) == 1
+            assert events[0].task.status.state == a2a_types.TaskState.TASK_STATE_COMPLETED
+            reply = "".join(part.text for part in events[0].task.artifacts[0].parts)
+            assert "ECHO:" in reply
+            assert "hello from official sdk" in reply
+            await client.close()
             await adapter.disconnect()
 
         asyncio.run(run())

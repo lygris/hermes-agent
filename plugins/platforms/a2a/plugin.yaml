@@ -34,10 +34,26 @@ optional_env:
     description: "Per-peer bearer tokens ('alice:tok1,bob:tok2'). Each remote agent gets its own credential; the matched name is the authenticated identity used for rate limiting, trust, and audit."
     prompt: "A2A per-peer tokens (name:token, comma-separated; or empty)"
     password: true
+  - name: A2A_PEER_TOKENS_FILE
+    description: "Path to a regular one-line file containing A2A_PEER_TOKENS for Docker/Kubernetes secret mounts. Do not set together with A2A_PEER_TOKENS."
+    prompt: "A2A per-peer token file path (or empty)"
+    password: false
   - name: A2A_BEARER_TOKEN
     description: "Shared bearer token for inbound A2A calls (identity falls back to caller IP). With no token of any kind => bind to 127.0.0.1 only (no remote access)."
     prompt: "A2A shared bearer token (or empty for localhost-only)"
     password: true
+  - name: A2A_BEARER_TOKEN_FILE
+    description: "Path to a regular one-line file containing A2A_BEARER_TOKEN for Docker/Kubernetes secret mounts. Do not set together with A2A_BEARER_TOKEN."
+    prompt: "A2A shared bearer token file path (or empty)"
+    password: false
+  - name: A2A_PUSH_SECRET
+    description: "Dedicated HMAC secret for A2A push-notification signing. Falls back to the bearer token when unset."
+    prompt: "A2A push notification signing secret (or empty to use bearer token)"
+    password: true
+  - name: A2A_PUSH_SECRET_FILE
+    description: "Path to a regular one-line file containing A2A_PUSH_SECRET for push-notification signing. Do not set together with A2A_PUSH_SECRET."
+    prompt: "A2A push secret file path (or empty)"
+    password: false
   - name: A2A_HOST
     description: "Inbound bind host. Defaults to 127.0.0.1; only widens to 0.0.0.0 when a bearer token is set AND you opt in here."
     prompt: "A2A bind host (default 127.0.0.1)"

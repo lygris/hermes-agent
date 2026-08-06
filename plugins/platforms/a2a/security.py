@@ -36,6 +36,12 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
+_SECRET_FILE_MAX_BYTES = 64 * 1024
+
+
+class A2ASecretFileError(RuntimeError):
+    """A configured A2A secret file is ambiguous, unsafe, or unreadable."""
+
 
 # --------------------------------------------------------------------------
 # Bearer auth + peer identity
@@ -43,7 +49,63 @@ logger = logging.getLogger(__name__)
 
 def get_bearer_token() -> str:
     """Return the configured shared inbound bearer token (empty if none)."""
-    return os.getenv("A2A_BEARER_TOKEN", "").strip()
+    return _secret_value("A2A_BEARER_TOKEN", "A2A_BEARER_TOKEN_FILE")
+
+
+def _read_secret_file(file_env: str) -> str:
+    """Read a one-line secret from the path named by ``file_env``.
+
+    Docker/Kubernetes secret mounts commonly include one trailing newline, so
+    that single line ending is ignored. Internal newlines, directories,
+    missing/unreadable files, and oversized files are treated as configuration
+    errors so auth fails closed instead of silently falling back.
+    """
+    raw_path = os.getenv(file_env, "").strip()
+    if not raw_path:
+        return ""
+    path = Path(raw_path)
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise A2ASecretFileError(f"{file_env} is not readable: {path}") from exc
+    if not path.is_file():
+        raise A2ASecretFileError(f"{file_env} must point to a regular file: {path}")
+    if stat.st_size > _SECRET_FILE_MAX_BYTES:
+        raise A2ASecretFileError(
+            f"{file_env} exceeds {_SECRET_FILE_MAX_BYTES} byte limit: {path}"
+        )
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise A2ASecretFileError(f"{file_env} is not readable: {path}") from exc
+    if not raw:
+        raise A2ASecretFileError(f"{file_env} is empty: {path}")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise A2ASecretFileError(f"{file_env} must be UTF-8 text: {path}") from exc
+    if text.endswith("\r\n"):
+        text = text[:-2]
+    elif text.endswith("\n") or text.endswith("\r"):
+        text = text[:-1]
+    if "\n" in text or "\r" in text:
+        raise A2ASecretFileError(f"{file_env} must contain exactly one line: {path}")
+    text = text.strip()
+    if not text:
+        raise A2ASecretFileError(f"{file_env} is empty after trimming: {path}")
+    return text
+
+
+def _secret_value(env_name: str, file_env: str) -> str:
+    inline = os.getenv(env_name, "").strip()
+    file_path = os.getenv(file_env, "").strip()
+    if inline and file_path:
+        raise A2ASecretFileError(
+            f"Both {env_name} and {file_env} are set; use exactly one secret source"
+        )
+    if file_path:
+        return _read_secret_file(file_env)
+    return inline
 
 
 def get_peer_tokens() -> dict[str, str]:
@@ -53,7 +115,7 @@ def get_peer_tokens() -> dict[str, str]:
     used for rate limiting, trust, and audit is authenticated — not whatever
     the request body claims.
     """
-    raw = os.getenv("A2A_PEER_TOKENS", "").strip()
+    raw = _secret_value("A2A_PEER_TOKENS", "A2A_PEER_TOKENS_FILE")
     out: dict[str, str] = {}
     for pair in raw.split(","):
         pair = pair.strip()
@@ -85,8 +147,12 @@ def authenticate(auth_header: Optional[str], client_ip: str = "") -> Optional[st
 
     Comparisons are constant-time (hmac.compare_digest).
     """
-    peer_tokens = get_peer_tokens()
-    shared = get_bearer_token()
+    try:
+        peer_tokens = get_peer_tokens()
+        shared = get_bearer_token()
+    except A2ASecretFileError:
+        logger.warning("A2A: invalid secret file configuration; rejecting request", exc_info=True)
+        return None
     if not peer_tokens and not shared:
         return f"ip:{client_ip or 'local'}"
     presented = _parse_bearer(auth_header)
@@ -102,7 +168,11 @@ def authenticate(auth_header: Optional[str], client_ip: str = "") -> Optional[st
 
 def localhost_only() -> bool:
     """True when we must refuse non-loopback binds (no token of any kind set)."""
-    return not (get_bearer_token() or get_peer_tokens())
+    try:
+        return not (get_bearer_token() or get_peer_tokens())
+    except A2ASecretFileError:
+        logger.warning("A2A: invalid secret file configuration; forcing localhost-only bind", exc_info=True)
+        return True
 
 
 def resolve_bind_host() -> str:
@@ -259,7 +329,7 @@ def get_push_secret() -> str:
     Falls back to the bearer token if no dedicated push secret is set.
     If neither is configured, push notifications are unsigned (localhost-only mode).
     """
-    secret = os.getenv("A2A_PUSH_SECRET", "").strip()
+    secret = _secret_value("A2A_PUSH_SECRET", "A2A_PUSH_SECRET_FILE")
     if secret:
         return secret
     return get_bearer_token()
