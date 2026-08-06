@@ -21,7 +21,7 @@ import time
 
 import pytest
 
-from tests.docker.conftest import docker_exec, docker_exec_sh, wait_for_path, wait_for_log, wait_for_docker_logs, poll_container
+from tests.docker.conftest import docker_exec, docker_exec_sh, wait_for_path, wait_for_log, wait_for_docker_logs, poll_container, restart_container as docker_restart_container
 
 
 def _docker(*args: str, **kw) -> subprocess.CompletedProcess[str]:
@@ -102,6 +102,71 @@ def test_stopped_gateway_stays_stopped_after_restart(restart_container: str) -> 
     # Down marker present.
     r = docker_exec_sh(container, "test -f /run/service/gateway-writer/down")
     assert r.returncode == 0, "down marker missing despite prior_state=stopped"
+
+def test_configured_default_gateway_restarts_when_state_missing(restart_container: str) -> None:
+    """If a configured default gateway loses gateway_state.json, restart heals it.
+
+    This covers the post-cache-crash contract: the default gateway is the one
+    main Discord-facing front door, so configured + missing state should come
+    back want-up after container restart. Named profiles remain opt-in only.
+    """
+    container = restart_container
+
+    # Configure the root/default gateway without real secrets. This is enough
+    # for the boot reconciler to detect operator intent and start the slot; the
+    # gateway process may later fail auth, but the desired-state contract is
+    # about s6 want-up after restart.
+    docker_exec_sh(
+        container,
+        "cat > /opt/data/config.yaml <<'EOF'\n"
+        "platforms:\n"
+        "  discord:\n"
+        "    enabled: true\n"
+        "    token: restart-test-token\n"
+        "discord:\n"
+        "  register_slash_commands: false\n"
+        "  register_skill_commands: false\n"
+        "EOF\n"
+        "rm -f /opt/data/gateway_state.json /opt/data/gateway.pid /opt/data/processes.json",
+        user="root",
+        timeout=10,
+    ).check_returncode()
+
+    docker_restart_container(container, timeout=60)
+    log = wait_for_log(container, "/opt/data/logs/container-boot.log", "profile=default")
+    assert "profile=default prior_state=running action=started" in log
+
+    state = docker_exec_sh(
+        container,
+        "python3 - <<'PY'\n"
+        "import json; print(json.load(open('/opt/data/gateway_state.json')).get('desired_state'))\n"
+        "PY",
+        timeout=10,
+    )
+    assert state.stdout.strip() == "running"
+    assert docker_exec_sh(container, "test -f /run/service/gateway-default/down").returncode != 0
+
+
+def test_configured_default_malformed_state_aborts_reconcile(restart_container: str) -> None:
+    """Malformed default state fails visibly instead of being treated as missing."""
+    container = restart_container
+
+    docker_exec_sh(
+        container,
+        "cat > /opt/data/config.yaml <<'EOF'\n"
+        "platforms:\n"
+        "  discord:\n"
+        "    enabled: true\n"
+        "    token: restart-test-token\n"
+        "EOF\n"
+        "printf '{not-json' > /opt/data/gateway_state.json",
+        user="root",
+        timeout=10,
+    ).check_returncode()
+
+    _docker("restart", container, timeout=60)
+    logs = wait_for_docker_logs(container, "malformed gateway desired state", deadline_s=30)
+    assert "/opt/data/gateway_state.json" in logs
 
 
 def test_stale_gateway_pid_cleaned_up_on_restart(restart_container: str) -> None:
