@@ -528,6 +528,28 @@ class TestTaskStore:
         # Second sweep does nothing (already terminal).
         assert store.fail_orphans(timeout_seconds=300) == []
 
+    def test_fail_orphans_never_expires_attention_states(self):
+        store = protocol.TaskStore()
+        store.create("t-submitted", "c1", "p")
+        store.create("t-working", "c1", "p")
+        store.create("t-input", "c1", "p")
+        store.create("t-auth", "c1", "p")
+        store.set_state("t-working", protocol.STATE_WORKING)
+        store.complete("t-input", protocol.STATE_INPUT_REQUIRED, "Which repo?")
+        store.complete("t-auth", protocol.STATE_AUTH_REQUIRED, "Please authenticate")
+        for rec in store._tasks.values():
+            rec["created_at"] = time.time() - 600
+
+        failed = store.fail_orphans(timeout_seconds=300)
+
+        assert set(failed) == {"t-submitted", "t-working"}
+        input_rec = store.get("t-input")
+        auth_rec = store.get("t-auth")
+        assert input_rec is not None
+        assert auth_rec is not None
+        assert input_rec["state"] == protocol.STATE_INPUT_REQUIRED
+        assert auth_rec["state"] == protocol.STATE_AUTH_REQUIRED
+
     def test_list_newest_first_with_filters(self):
         store = protocol.TaskStore()
         store.create("t1", "c1", "p")

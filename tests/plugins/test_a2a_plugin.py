@@ -1773,6 +1773,147 @@ class TestMultiAgentRouting:
         assert protocol.extract_text(task["status"]["message"]) == expected_text
         assert "artifacts" not in task
 
+    def test_message_task_id_continuation_reuses_attention_task_and_context(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        agent = adapter._route_for_request("/work/", {"tenant": "work"})["agent"]
+        calls = []
+
+        def fake_forward(agent_arg, peer, context_id, framed_text):
+            calls.append((agent_arg["slug"], peer, context_id, framed_text))
+            if len(calls) == 1:
+                return "[INPUT_REQUIRED] Which repo?", protocol.STATE_COMPLETED
+            assert "Hermes Agent" not in framed_text  # sanity: continuation carries user answer, not a new system prompt
+            return "continued answer", protocol.STATE_COMPLETED
+
+        adapter._forward_to_profile = fake_forward  # type: ignore
+        first = adapter._rpc_message_send(1, {
+            "tenant": "work",
+            "message": protocol.text_message(protocol.ROLE_USER, "review it", context_id="ctx-follow"),
+        }, "peer-x", agent=agent)["result"]
+        assert first["status"]["state"] == protocol.STATE_INPUT_REQUIRED
+        adapter.tasks._tasks[first["id"]]["created_at"] = time.time() - 600
+
+        followup_msg = protocol.text_message(protocol.ROLE_USER, "the hermes repo")
+        followup_msg["taskId"] = first["id"]
+        second = adapter._rpc_message_send(2, {
+            "tenant": "work",
+            "message": followup_msg,
+        }, "peer-x", agent=agent)["result"]
+
+        assert second["id"] == first["id"]
+        assert second["contextId"] == "ctx-follow"
+        assert second["status"]["state"] == protocol.STATE_COMPLETED
+        assert protocol.extract_text(second["artifacts"][0]) == "continued answer"
+        assert [c[2] for c in calls] == ["ctx-follow", "ctx-follow"]
+        assert adapter.tasks.fail_orphans(timeout_seconds=300) == []
+
+    def test_message_task_id_continuation_requires_same_scope_and_attention_state(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {
+                "research": {"profile": "research", "tenant": "research"},
+                "dev": {"profile": "dev", "tenant": "dev"},
+            }
+        }))
+        research = adapter._agents["research"]
+        dev = adapter._agents["dev"]
+        adapter.tasks.create("task-r", "ctx-r", "peer", *adapter._scope_for_agent(research))
+        adapter.tasks.complete("task-r", protocol.STATE_INPUT_REQUIRED, "Which repo?")
+
+        cross_scope_msg = protocol.text_message(protocol.ROLE_USER, "answer", context_id="ctx-r")
+        cross_scope_msg["taskId"] = "task-r"
+        cross_scope = adapter._rpc_message_send(1, {
+            "tenant": "dev",
+            "message": cross_scope_msg,
+        }, "peer", agent=dev)
+        assert cross_scope["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+
+        same_route_other_peer_msg = protocol.text_message(protocol.ROLE_USER, "answer", context_id="ctx-r")
+        same_route_other_peer_msg["taskId"] = "task-r"
+        same_route_other_peer = adapter._rpc_message_send(4, {
+            "tenant": "research",
+            "message": same_route_other_peer_msg,
+        }, "peer-b", agent=research)
+        assert same_route_other_peer["error"]["code"] == protocol.ERR_TASK_NOT_FOUND
+        rec = adapter.tasks.get("task-r", *adapter._scope_for_agent(research))
+        assert rec is not None
+        assert rec["state"] == protocol.STATE_INPUT_REQUIRED
+
+        adapter.tasks.create("task-done", "ctx-dev", "peer", *adapter._scope_for_agent(dev))
+        adapter.tasks.complete("task-done", protocol.STATE_COMPLETED, "done")
+        non_attention_msg = protocol.text_message(protocol.ROLE_USER, "more", context_id="ctx-dev")
+        non_attention_msg["taskId"] = "task-done"
+        non_attention = adapter._rpc_message_send(2, {
+            "tenant": "dev",
+            "message": non_attention_msg,
+        }, "peer", agent=dev)
+        assert non_attention["error"]["code"] == protocol.ERR_INVALID_PARAMS
+
+        mismatch_msg = protocol.text_message(protocol.ROLE_USER, "answer", context_id="wrong-ctx")
+        mismatch_msg["taskId"] = "task-r"
+        mismatch = adapter._rpc_message_send(3, {
+            "tenant": "research",
+            "message": mismatch_msg,
+        }, "peer", agent=research)
+        assert mismatch["error"]["code"] == protocol.ERR_INVALID_PARAMS
+
+    def test_background_profile_completion_respects_cancel_race(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        agent = adapter._route_for_request("/work/", {"tenant": "work"})["agent"]
+        started = threading.Event()
+        release = threading.Event()
+        push_calls = []
+        completed_before = protocol.metrics.tasks_completed
+        failed_before = protocol.metrics.tasks_failed
+
+        def fake_forward(agent_arg, peer, context_id, framed_text):
+            started.set()
+            assert release.wait(timeout=5)
+            return "late work done", protocol.STATE_COMPLETED
+
+        adapter._forward_to_profile = fake_forward  # type: ignore
+        adapter._send_push_notification = lambda *args: push_calls.append(args)  # type: ignore
+        resp = adapter._rpc_message_send(1, {
+            "tenant": "work",
+            "configuration": {"returnImmediately": True},
+            "message": protocol.text_message(protocol.ROLE_USER, "do slow work", context_id="ctx-cancel"),
+        }, "peer-x", agent=agent)
+        task = resp["result"]
+        assert task["status"]["state"] == protocol.STATE_WORKING
+        assert started.wait(timeout=5)
+
+        cancel = adapter._rpc_tasks_cancel(2, {"taskId": task["id"], "tenant": "work"}, agent=agent)
+        assert cancel["result"]["status"]["state"] == protocol.STATE_CANCELED
+        release.set()
+
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            current = adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))
+            assert current is not None
+            if current["state"] == protocol.STATE_CANCELED:
+                break
+            time.sleep(0.01)
+        time.sleep(0.05)
+        rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))
+        assert rec is not None
+        assert rec["state"] == protocol.STATE_CANCELED
+        assert rec["reply"] == ""
+        assert push_calls == []
+        assert protocol.metrics.tasks_completed == completed_before
+        assert protocol.metrics.tasks_failed == failed_before
+
     def test_local_auth_required_marker_maps_to_auth_required_state(self, monkeypatch):
         monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
         monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)

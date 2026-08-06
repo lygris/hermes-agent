@@ -45,6 +45,8 @@ STATE_CANCELED = "TASK_STATE_CANCELED"
 STATE_REJECTED = "TASK_STATE_REJECTED"
 
 TERMINAL_STATES = frozenset({STATE_COMPLETED, STATE_FAILED, STATE_CANCELED, STATE_REJECTED})
+ATTENTION_STATES = frozenset({STATE_INPUT_REQUIRED, STATE_AUTH_REQUIRED})
+ORPHANABLE_STATES = frozenset({STATE_SUBMITTED, STATE_WORKING})
 
 # A2A v1.0 message roles.
 ROLE_USER = "ROLE_USER"
@@ -369,6 +371,15 @@ def extract_context_id(params: dict) -> str:
     return ctx or str(params.get("contextId") or "")
 
 
+def extract_task_id(params: dict) -> str:
+    """v1.0 continuations put taskId inside the Message; tolerate top-level."""
+    msg = params.get("message") or {}
+    task_id = ""
+    if isinstance(msg, dict):
+        task_id = str(msg.get("taskId") or msg.get("task_id") or "")
+    return task_id or str(params.get("taskId") or params.get("id") or "")
+
+
 def build_task(
     task_id: str,
     context_id: str,
@@ -626,6 +637,10 @@ class TaskStore:
             rec = self._tasks.get(task_id)
             if rec and rec["state"] not in TERMINAL_STATES:
                 rec["state"] = state
+                if state in ORPHANABLE_STATES:
+                    rec["created_at"] = time.time()
+                    rec["reply"] = ""
+                    rec.pop("completed_at", None)
 
     def set_push_config(self, task_id: str, url: str,
                         agent_slug: str = "", tenant: str = "") -> Optional[dict]:
@@ -693,7 +708,7 @@ class TaskStore:
             return dict(rec)
 
     def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
-        """Transition a task to a terminal state. Idempotent."""
+        """Transition a task to an attention or terminal outcome. Idempotent for terminal states."""
         watchers: list[Future] = []
         with self._lock:
             rec = self._tasks.get(task_id)
@@ -758,7 +773,7 @@ class TaskStore:
             now = time.time()
             stale = [
                 tid for tid, rec in self._tasks.items()
-                if rec["state"] not in TERMINAL_STATES
+                if rec["state"] in ORPHANABLE_STATES
                 and now - rec["created_at"] > timeout_seconds
             ]
         failed = []

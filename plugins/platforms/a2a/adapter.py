@@ -849,6 +849,14 @@ class A2AAdapter(BasePlatformAdapter):
                     return marker_state, stripped[len(marker):].strip()
         return state, reply
 
+    @staticmethod
+    def _task_error(code: int, message: str) -> dict:
+        return {"__a2a_task_error__": {"code": code, "message": message}}
+
+    @staticmethod
+    def _is_task_error(value: Optional[dict]) -> bool:
+        return isinstance(value, dict) and "__a2a_task_error__" in value
+
     def _record_task_outcome(
         self,
         *,
@@ -860,6 +868,14 @@ class A2AAdapter(BasePlatformAdapter):
         started: float,
     ) -> tuple[str, str]:
         state, reply = self._normalize_terminal_reply(state, reply)
+        completed = self.tasks.complete(task_id, state, reply)
+        if completed is None:
+            # The task may have been canceled while a background profile was
+            # still running. Respect the already-terminal state and do not emit
+            # a conflicting reply, push notification, or metric.
+            rec = self.tasks.get(task_id)
+            return (rec.get("state", state), rec.get("reply", "")) if rec else (state, reply)
+
         protocol.persist_message(context_id, "agent", reply, task_id)
         security.audit("outbound", peer, task_id, reply)
         if state in (
@@ -872,7 +888,6 @@ class A2AAdapter(BasePlatformAdapter):
             protocol.metrics.record_latency(time.time() - started)
         else:
             protocol.metrics.tasks_failed += 1
-        self.tasks.complete(task_id, state, reply)
         self._send_push_notification(task_id, context_id, reply, state)
         return state, reply
 
@@ -909,8 +924,40 @@ class A2AAdapter(BasePlatformAdapter):
         """
         agent = agent or self._agents[""]
         text = protocol.extract_text(params)
-        context_id = protocol.extract_context_id(params) or protocol.new_context_id()
-        task_id = protocol.new_task_id()
+        requested_task_id = protocol.extract_task_id(params)
+        message_context_id = protocol.extract_context_id(params)
+        scope = self._scope_for_agent(agent)
+        continuing = False
+        existing_rec = None
+
+        if requested_task_id:
+            existing_rec = self.tasks.get(requested_task_id, *scope)
+            if not existing_rec:
+                return self._task_error(
+                    protocol.ERR_TASK_NOT_FOUND,
+                    f"task not found: {requested_task_id}",
+                ), None
+            if existing_rec.get("peer") != peer:
+                return self._task_error(
+                    protocol.ERR_TASK_NOT_FOUND,
+                    f"task not found: {requested_task_id}",
+                ), None
+            if existing_rec["state"] not in protocol.ATTENTION_STATES:
+                return self._task_error(
+                    protocol.ERR_INVALID_PARAMS,
+                    f"task {requested_task_id} is not awaiting input or auth",
+                ), None
+            if message_context_id and message_context_id != existing_rec["context_id"]:
+                return self._task_error(
+                    protocol.ERR_INVALID_PARAMS,
+                    "message.contextId must match the continued task contextId",
+                ), None
+            task_id = existing_rec["task_id"]
+            context_id = existing_rec["context_id"]
+            continuing = True
+        else:
+            context_id = message_context_id or protocol.new_context_id()
+            task_id = protocol.new_task_id()
 
         # Anti-loop ping-pong protection
         turn = self._turns.track(context_id)
@@ -918,7 +965,7 @@ class A2AAdapter(BasePlatformAdapter):
             protocol.metrics.anti_loop_triggers += 1
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)",
                            context_id, turn, protocol.max_pingpong_turns())
-            rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
+            rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
             self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_REJECTED,
@@ -929,7 +976,7 @@ class A2AAdapter(BasePlatformAdapter):
             ), None
 
         if not text:
-            rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
+            rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
             self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_REJECTED,
@@ -941,8 +988,10 @@ class A2AAdapter(BasePlatformAdapter):
         protocol.persist_message(context_id, "user", text, task_id)
         protocol.metrics.inbound_total += 1
 
-        rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
+        rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
         self._register_inline_push(task_id, params, agent=agent)
+        if continuing:
+            self.tasks.set_state(task_id, protocol.STATE_WORKING)
 
         if not agent.get("local", True):
             if self._return_immediately(params):
@@ -1158,6 +1207,9 @@ class A2AAdapter(BasePlatformAdapter):
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
         terminal, pending = self._prepare_task(params, peer, agent=agent)
         if terminal is not None:
+            if self._is_task_error(terminal):
+                err = terminal["__a2a_task_error__"]
+                return protocol.jsonrpc_error(req_id, err["code"], err["message"])
             result = protocol.send_message_response(terminal) if v1_response else terminal
             return protocol.jsonrpc_result(req_id, result)
         state, reply = self._await_reply(pending)
@@ -1206,10 +1258,15 @@ class A2AAdapter(BasePlatformAdapter):
         """Handle message/stream as an SSE response of JSON-RPC-wrapped
         StreamResponse events (A2A v1.0 §9.4)."""
         protocol.metrics.streams_started += 1
-        self._sse_headers(handler)
 
         try:
             terminal, pending = self._prepare_task(params, peer, agent=agent)
+            if self._is_task_error(terminal):
+                err = (terminal or {}).get("__a2a_task_error__", {})
+                handler._json(200, protocol.jsonrpc_error(req_id, err["code"], err["message"]))
+                return
+
+            self._sse_headers(handler)
             if terminal is not None:
                 self._emit_terminal(
                     handler, terminal["id"], terminal["contextId"],
@@ -1217,6 +1274,10 @@ class A2AAdapter(BasePlatformAdapter):
                     protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}),
                     req_id=req_id,
                 )
+                return
+
+            if pending is None:
+                handler._json(200, protocol.jsonrpc_error(req_id, protocol.ERR_INVALID_PARAMS, "task was not dispatched"))
                 return
 
             task_id, context_id = pending["task_id"], pending["context_id"]
