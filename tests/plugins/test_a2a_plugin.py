@@ -16,6 +16,7 @@ import json
 import os
 import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import Future
@@ -1448,6 +1449,162 @@ def test_agent_card_can_advertise_tenant():
 
 
 class TestMultiAgentRouting:
+    def test_served_agents_file_routes_profiles_and_preserves_root(self, monkeypatch, tmp_path):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({
+            "work": {"profile": "work", "path": "work", "capabilities": ["code"]},
+            "research": {"profile": "research", "path": "research", "capabilities": ["web", "research"]},
+            "infra": {"profile": "infra", "path": "infra", "capabilities": ["terminal"]},
+        }), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert adapter._route_for_path("/")["agent"]["slug"] == ""
+        assert adapter._route_for_path("/unknown/path")["agent"]["slug"] == ""
+        assert adapter._route_for_path("/work/.well-known/agent-card.json")["agent"]["profile"] == "work"
+        assert adapter._route_for_path("/research/.well-known/agent-card.json")["agent"]["profile"] == "research"
+        assert adapter._route_for_path("/infra/.well-known/agent-card.json")["agent"]["profile"] == "infra"
+        assert adapter._agents[""]["local"] is True
+
+    def test_explicit_extra_agents_take_precedence_over_served_agents_file(self, monkeypatch, tmp_path):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": {"profile": "work"}}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"dev": {"profile": "dev", "tenant": "dev"}}
+        }))
+
+        assert "dev" in adapter._agents
+        assert "work" not in adapter._agents
+
+    @pytest.mark.parametrize("key", ["agents", "served_agents"])
+    def test_explicit_empty_extra_agents_suppress_served_agents_file(self, monkeypatch, tmp_path, key):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": {"profile": "work"}}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={key: {}}))
+
+        assert set(adapter._agents) == {""}
+
+    def test_config_served_agents_take_precedence_over_served_agents_file(self, monkeypatch, tmp_path):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": {"profile": "work"}}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(
+            A2AAdapter,
+            "_load_global_a2a_config",
+            lambda self: {"a2a_served_agents": {"research": {"profile": "research"}}},
+        )
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert "research" in adapter._agents
+        assert "work" not in adapter._agents
+
+    @pytest.mark.parametrize("cfg", [
+        {"a2a_served_agents": {}},
+        {"a2a": {"served_agents": {}}},
+    ])
+    def test_explicit_empty_global_served_agents_suppress_served_agents_file(self, monkeypatch, tmp_path, cfg):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": {"profile": "work"}}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: cfg)
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+
+    @pytest.mark.parametrize("case", ["missing", "malformed", "oversized", "directory"])
+    def test_invalid_served_agents_file_warns_and_fails_closed(self, monkeypatch, tmp_path, caplog, case):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        if case == "missing":
+            pass
+        elif case == "malformed":
+            served_file.write_text("{not-json", encoding="utf-8")
+        elif case == "oversized":
+            served_file.write_text(" " * 70000, encoding="utf-8")
+        elif case == "directory":
+            served_file.mkdir()
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+        assert "A2A_SERVED_AGENTS_FILE" in caplog.text
+
+    def test_invalid_served_agent_file_entry_warns_and_fails_closed(self, monkeypatch, tmp_path, caplog):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({
+            "work": {"profile": "work"},
+            "bad": {"profile": "bad", "path": "health"},
+        }), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+        assert "A2A_SERVED_AGENTS_FILE" in caplog.text
+
+    @pytest.mark.parametrize("bad_entry", [
+        {"profile": "work", "timeout": "soon"},
+        {"profile": "work", "timeout": -1},
+        {"profile": ["work"]},
+        {"profile": "work", "capabilities": 42},
+        {"profile": "work", "capabilities": ["code", 7]},
+    ])
+    def test_malformed_served_agent_file_fields_fail_closed_without_crashing(
+        self,
+        monkeypatch,
+        tmp_path,
+        caplog,
+        bad_entry,
+    ):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": bad_entry}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+        assert "A2A_SERVED_AGENTS_FILE" in caplog.text
+
     def test_path_routed_agent_card_uses_prefix_and_canonical_path(self, monkeypatch):
         from plugins.platforms.a2a.adapter import A2AAdapter
         from gateway.config import PlatformConfig
@@ -1520,6 +1677,121 @@ class TestMultiAgentRouting:
         assert terminal["status"]["state"] == protocol.STATE_COMPLETED
         assert protocol.extract_text(terminal["artifacts"][0]) == "dev reply"
         assert adapter.tasks.get(terminal["id"])["state"] == protocol.STATE_COMPLETED
+
+    def test_work_profile_return_immediately_returns_working_then_completes(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        agent = adapter._route_for_request("/work/", {"tenant": "work"})["agent"]
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_forward(agent_arg, peer, context_id, framed_text):
+            assert agent_arg["slug"] == "work"
+            assert peer == "peer-x"
+            assert context_id == "ctx-work"
+            assert "do slow work" in framed_text
+            started.set()
+            assert release.wait(timeout=5)
+            return "work done", protocol.STATE_COMPLETED
+
+        adapter._forward_to_profile = fake_forward  # type: ignore
+        resp = adapter._rpc_message_send(1, {
+            "tenant": "work",
+            "configuration": {"returnImmediately": True},
+            "message": protocol.text_message(protocol.ROLE_USER, "do slow work", context_id="ctx-work"),
+        }, "peer-x", agent=agent)
+
+        task = resp["result"]
+        assert task["status"]["state"] == protocol.STATE_WORKING
+        assert started.wait(timeout=5)
+        assert adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))["state"] == protocol.STATE_WORKING
+
+        release.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))
+            assert rec is not None
+            if rec["state"] == protocol.STATE_COMPLETED:
+                break
+            time.sleep(0.01)
+        rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))
+        assert rec is not None
+        assert rec["state"] == protocol.STATE_COMPLETED
+        assert rec["reply"] == "work done"
+
+    def test_work_profile_return_immediately_false_stays_synchronous(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        agent = adapter._route_for_request("/work/", {"tenant": "work"})["agent"]
+        called = []
+
+        def fake_forward(agent_arg, peer, context_id, framed_text):
+            called.append((agent_arg["slug"], peer, context_id))
+            return "sync work done", protocol.STATE_COMPLETED
+
+        adapter._forward_to_profile = fake_forward  # type: ignore
+        resp = adapter._rpc_message_send(1, {
+            "tenant": "work",
+            "configuration": {"returnImmediately": False},
+            "message": protocol.text_message(protocol.ROLE_USER, "do sync work", context_id="ctx-sync"),
+        }, "peer-x", agent=agent)
+
+        task = resp["result"]
+        assert called == [("work", "peer-x", "ctx-sync")]
+        assert task["status"]["state"] == protocol.STATE_COMPLETED
+        assert protocol.extract_text(task["artifacts"][0]) == "sync work done"
+
+    @pytest.mark.parametrize("marker, expected_state, expected_text", [
+        ("[INPUT_REQUIRED] Which repo?", protocol.STATE_INPUT_REQUIRED, "Which repo?"),
+        ("[AUTH_REQUIRED] Please authenticate GitHub", protocol.STATE_AUTH_REQUIRED, "Please authenticate GitHub"),
+    ])
+    def test_work_profile_markers_map_to_task_states(self, marker, expected_state, expected_text):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work", "tenant": "work"}}
+        }))
+        agent = adapter._route_for_request("/work/", {"tenant": "work"})["agent"]
+        adapter._forward_to_profile = lambda *args: (marker, protocol.STATE_COMPLETED)  # type: ignore
+
+        resp = adapter._rpc_message_send(1, {
+            "tenant": "work",
+            "message": protocol.text_message(protocol.ROLE_USER, "do gated work", context_id="ctx-marker"),
+        }, "peer-x", agent=agent)
+
+        task = resp["result"]
+        assert task["status"]["state"] == expected_state
+        assert protocol.extract_text(task["status"]["message"]) == expected_text
+        assert "artifacts" not in task
+
+    def test_local_auth_required_marker_maps_to_auth_required_state(self, monkeypatch):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        adapter, base = _make_live_adapter(
+            monkeypatch,
+            reply_fn=lambda e: "[AUTH_REQUIRED] Please authenticate GitHub",
+        )
+
+        async def run():
+            assert await adapter.connect() is True
+            resp = await asyncio.to_thread(_post_json, base + "/", _send_body("clone private repo"))
+            task = resp["result"]
+            assert task["status"]["state"] == protocol.STATE_AUTH_REQUIRED
+            message = protocol.extract_text(task["status"]["message"])
+            assert message == "Please authenticate GitHub"
+            assert "artifacts" not in task
+            await adapter.disconnect()
+
+        asyncio.run(run())
 
 
 class TestClientTenantAndDiscovery:

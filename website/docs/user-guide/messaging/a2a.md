@@ -69,6 +69,40 @@ Inbound tasks are injected into a **live gateway session** — the same agent, m
 
 Interoperability is verified against the official Python `a2a-sdk` (card resolution, `SendMessage`, streaming).
 
+### Serving multiple local profiles
+
+The root URL (`/`) always serves the current gateway/default profile. To expose
+specialist profiles on URL prefixes, configure served agents:
+
+```yaml
+a2a_served_agents:
+  work: { profile: work, path: work, capabilities: [code] }
+  research: { profile: research, path: research, capabilities: [web, research] }
+  infra: { profile: infra, path: infra, capabilities: [terminal] }
+```
+
+This makes cards and tasks route by path, while preserving root/default behavior:
+
+- `/.well-known/agent-card.json` → gateway/default profile
+- `/work/.well-known/agent-card.json` and `/work/` POSTs → `work` profile
+- `/research/.well-known/agent-card.json` and `/research/` POSTs → `research` profile
+- `/infra/.well-known/agent-card.json` and `/infra/` POSTs → `infra` profile
+
+For container deployments, set `A2A_SERVED_AGENTS_FILE` to a source-owned
+regular UTF-8 JSON file with the same dict/list shape instead of mutating live
+`config.yaml`. Explicit config always wins; the file is only used when
+`platforms.a2a.extra.agents` / `served_agents`, `a2a_served_agents`, and
+`a2a.served_agents` are absent. Missing, malformed, oversized, unreadable, or
+invalid file entries warn and fail closed to the root/default profile only.
+
+For non-local served profiles, v1.0 `configuration.returnImmediately: true`
+returns a queryable `TASK_STATE_WORKING` task promptly, then completes that same
+task record when the forwarded profile reply arrives. Without it, served-profile
+calls remain synchronous. A reply that starts with `[INPUT_REQUIRED]` maps to
+`TASK_STATE_INPUT_REQUIRED`; `[AUTH_REQUIRED]` maps to
+`TASK_STATE_AUTH_REQUIRED`. The marker is stripped before the message is sent
+back to the peer.
+
 ## Security model
 
 Secure by default; every widening step is explicit:
@@ -100,9 +134,14 @@ Secure by default; every widening step is explicit:
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply |
 | `A2A_PUSH_SECRET` | bearer token | HMAC secret for push-notification signing |
 | `A2A_PUSH_SECRET_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PUSH_SECRET`; mutually exclusive with inline. Falls back to bearer token/file when unset |
+| `A2A_SERVED_AGENTS_FILE` | _(unset)_ | Path to a regular UTF-8 JSON file containing served-agent routes; used only when no explicit served-agent config exists |
 | `A2A_ADVERTISED_TOOLSETS` | all registered | Restrict which skills appear on the Agent Card |
 
 Secret files must be UTF-8 regular files, no larger than 64 KiB, with exactly one logical line. One trailing newline from Docker/Kubernetes secret mounts is ignored. Missing/unreadable files, directories, oversized files, internal newlines, and setting both an inline env var and its `_FILE` partner fail closed: inbound auth rejects and remote bind falls back to localhost-only.
+
+`A2A_SERVED_AGENTS_FILE` is source-owned routing configuration, not a secret;
+it still uses regular-file, UTF-8, and 64 KiB bounds so deployments fail closed
+instead of exposing stale or partial routes.
 
 Behind a reverse proxy or Kubernetes Service, set `A2A_PUBLIC_URL` (or rely on `X-Forwarded-Host`/`X-Forwarded-Proto`) so the Agent Card advertises a URL peers can actually call back.
 

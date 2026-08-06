@@ -55,6 +55,11 @@ ROLE_AGENT = "ROLE_AGENT"
 # TASK_STATE_INPUT_REQUIRED (marker stripped, text in status.message).
 INPUT_REQUIRED_MARKER = "[INPUT_REQUIRED]"
 
+# The agent starts its reply with this marker when the peer must authenticate or
+# grant access before work can continue; the adapter maps it to
+# TASK_STATE_AUTH_REQUIRED (marker stripped, text in status.message).
+AUTH_REQUIRED_MARKER = "[AUTH_REQUIRED]"
+
 # JSON-RPC / A2A error codes.
 # -32001..-32003 are A2A spec-defined and used only with their spec semantics.
 # Custom errors live at -32050..-32059 (JSON-RPC implementation-defined server

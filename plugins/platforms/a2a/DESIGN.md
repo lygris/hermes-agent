@@ -21,8 +21,9 @@ must not touch core files.** A2A now lives entirely under
   `supportedInterfaces` aware, tolerates 0.3 cards).
 - `a2a_call(agent, message, context_id?)` — send a JSON-RPC `message/send`
   task to a peer, return the reply. Multi-turn via `context_id` (carried
-  inside the Message per v1.0). Surfaces `TASK_STATE_INPUT_REQUIRED` so the
-  model knows to answer and continue the context.
+  inside the Message per v1.0). Surfaces `TASK_STATE_INPUT_REQUIRED` and
+  `TASK_STATE_AUTH_REQUIRED` so the model knows to answer and continue the
+  context.
 - `a2a_list()` — configured peers + persisted conversations + metrics.
 - `a2a_history(context_id, limit?)` — recall a persisted conversation
   (this is the production consumer of the persistence layer).
@@ -59,9 +60,23 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   reattaches to a running task's stream via store watchers. A watchdog fails
   orphaned tasks after 5 minutes (idempotent transitions — no double
   counting in metrics).
-- **input-required:** the platform hint tells the agent to start a reply with
-  `[INPUT_REQUIRED]` when it needs clarification; the adapter maps that to
-  `TASK_STATE_INPUT_REQUIRED` with the question in `status.message`.
+- **terminal markers:** the platform hint tells the agent to start a reply with
+  `[INPUT_REQUIRED]` when it needs clarification, or `[AUTH_REQUIRED]` when the
+  peer must authenticate/grant access. The adapter strips the marker and maps
+  the task to `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED` with the
+  question/request in `status.message`.
+- **Served profile routes:** root/default (`/`) always maps to the live gateway
+  profile. Optional served-agent routes expose additional local Hermes profiles
+  at URL prefixes (for example `/work/`, `/research/`, `/infra/`) using
+  `platforms.a2a.extra.agents`, `a2a_served_agents`, or `a2a.served_agents`.
+  Container deployments can set `A2A_SERVED_AGENTS_FILE` to a source-owned
+  regular UTF-8 JSON file with that same dict/list shape; the file is used only
+  when explicit config is absent. Malformed, missing, oversized, unreadable, or
+  invalid file entries warn and fail closed to root/default only.
+  v1.0 `configuration.returnImmediately: true` is honored for non-local served
+  profiles: Hermes records a queryable `TASK_STATE_WORKING` task immediately and
+  completes that same `TaskStore` record from a bounded background profile
+  forward. Without `returnImmediately`, served-profile calls remain synchronous.
 - **Push notifications:** config accepted inline in `message/send`
   (`configuration.taskPushNotificationConfig`) or via the create method
   (returns `configId` + `createdAt`). On terminal transition the callback
@@ -147,11 +162,12 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
 | #56435 | Task completion notifications | push notifications (`_send_push_notification`) |
 | #25176, #689 | Agent↔agent messaging across machines | client tools + inbound adapter |
 | #7517 et al. | Multi-peer orchestration | `a2a_orchestrate` |
+| Container profile routing | Source-owned served-profile file | `A2A_SERVED_AGENTS_FILE`, `adapter._load_served_agents_file` |
 
 ## Deliberately out of scope (future, not this pass)
 - **a2a-sdk / gRPC + HTTP+JSON bindings.** Only the JSONRPC binding is
   served; the card advertises exactly that.
-- **`tenant` field, extended Agent Card, `stateTransitionHistory`.**
+- **Extended Agent Card and `stateTransitionHistory`.**
 - **True task abort:** `tasks/cancel` marks the task canceled and drops the
   reply, but cannot abort the live session's in-flight turn.
 - **DID / Ed25519 identity, OAuth2 scopes, x402 micropayments** (#14559

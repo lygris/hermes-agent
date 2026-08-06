@@ -54,6 +54,10 @@ optional_env:
     description: "Path to a regular one-line file containing A2A_PUSH_SECRET for push-notification signing. Do not set together with A2A_PUSH_SECRET."
     prompt: "A2A push secret file path (or empty)"
     password: false
+  - name: A2A_SERVED_AGENTS_FILE
+    description: "Path to a regular UTF-8 JSON file containing served-agent profile routes. Used only when platforms.a2a.extra.agents / served_agents and config a2a_served_agents / a2a.served_agents are unset. Invalid files fail closed to the root/default agent."
+    prompt: "A2A served-agent routes JSON file path (or empty)"
+    password: false
   - name: A2A_HOST
     description: "Inbound bind host. Defaults to 127.0.0.1; only widens to 0.0.0.0 when a bearer token is set AND you opt in here."
     prompt: "A2A bind host (default 127.0.0.1)"
