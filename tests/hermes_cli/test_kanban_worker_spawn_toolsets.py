@@ -138,6 +138,138 @@ def test_default_spawn_model_override_survives_real_cli_parse(monkeypatch, tmp_p
     assert args.query == "work kanban task t_spawn_tools"
 
 
+
+def test_default_spawn_repairs_root_created_task_log_before_append(monkeypatch, tmp_path):
+    """Root-run dispatchers must not strand logs unreadable to worker profiles.
+
+    A gateway supervisor can run the dispatcher as root and create
+    ``kanban/logs/t_*.log`` as root:root 0644. The worker process then runs as
+    the hermes UID/GID and needs to append to the same task log on retries.
+    Before opening the file for append, the dispatcher should narrowly chown
+    that exact task log to the hermes runtime user/group, not broaden modes.
+    """
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+
+    chowns: list[tuple[int, int]] = []
+    monkeypatch.setattr(kb, "_runtime_hermes_ids", lambda: (10000, 10000))
+    monkeypatch.setattr(kb.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(kb.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+
+    class FakeProc:
+        pid = 4245
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: FakeProc())
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log_dir = root / "kanban" / "logs"
+    log_dir.mkdir(parents=True)
+    log_path = log_dir / "t_deadbeef.log"
+    log_path.write_bytes(b"previous attempt\n")
+    log_path.chmod(0o644)
+
+    task = _make_task(kb, assignee="elias")
+    task.id = "t_deadbeef"
+    pid = kb._default_spawn(task, str(workspace))
+
+    assert pid == 4245
+    assert chowns == [(10000, 10000)]
+    assert (log_path.stat().st_mode & 0o777) == 0o644
+
+
+def test_worker_log_final_open_failure_closes_bound_parent_fd(monkeypatch, tmp_path):
+    """Root worker-log open must not leak the bound parent fd on final-open refusal."""
+    root = tmp_path / ".hermes"
+    log_dir = root / "kanban" / "logs"
+    log_dir.mkdir(parents=True)
+    log_path = log_dir / "t_deadbeef.log"
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb.os, "geteuid", lambda: 0, raising=False)
+    root_fd = os.open(str(log_dir), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    closed: list[int] = []
+    real_open = kb.os.open
+    real_close = kb.os.close
+
+    def fake_open(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "t_deadbeef.log" and dir_fd == root_fd:
+            raise OSError("synthetic final-open refusal")
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    def fake_close(fd):
+        if fd == root_fd:
+            closed.append(fd)
+        return real_close(fd)
+
+    monkeypatch.setattr(kb, "_open_dir_fd_from_root", lambda root_arg, parts: root_fd)
+    monkeypatch.setattr(kb.os, "open", fake_open)
+    monkeypatch.setattr(kb.os, "close", fake_close)
+
+    try:
+        with pytest.raises(OSError, match="synthetic final-open refusal"):
+            kb._open_worker_log_for_append(log_path)
+    finally:
+        if not closed:
+            real_close(root_fd)
+
+    assert closed == [root_fd]
+
+
+def test_default_spawn_fails_closed_on_task_log_parent_swap(monkeypatch, tmp_path):
+    """Root dispatcher must not follow swapped kanban/logs parents."""
+    root = tmp_path / ".hermes"
+    profile = root / "profiles" / "elias"
+    profile.mkdir(parents=True)
+    root.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    profile.joinpath("config.yaml").write_text("{}\n", encoding="utf-8")
+    monkeypatch.setenv("HERMES_HOME", str(root))
+
+    from hermes_cli import kanban_db as kb
+
+    monkeypatch.setattr(kb, "_resolve_hermes_argv", lambda: ["hermes"])
+    monkeypatch.setattr(kb, "_runtime_hermes_ids", lambda: (10000, 10000))
+    monkeypatch.setattr(kb.os, "geteuid", lambda: 0, raising=False)
+    chowns: list[tuple[int, int]] = []
+    monkeypatch.setattr(kb.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: None)
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    log_dir = root / "kanban" / "logs"
+    log_dir.mkdir(parents=True)
+    log_path = log_dir / "t_deadbeef.log"
+    log_path.write_bytes(b"previous attempt\n")
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    real_root_and_rel = kb._worker_log_root_and_rel
+
+    def swap_logs(path: Path):
+        result = real_root_and_rel(path)
+        if result is not None and log_dir.is_dir():
+            log_dir.rename(root / "kanban" / "logs-real")
+            log_dir.symlink_to(attacker, target_is_directory=True)
+        return result
+
+    monkeypatch.setattr(kb, "_worker_log_root_and_rel", swap_logs)
+    task = _make_task(kb, assignee="elias")
+    task.id = "t_deadbeef"
+
+    with pytest.raises(OSError):
+        kb._default_spawn(task, str(workspace))
+
+    assert chowns == []
+
 def test_resolve_worker_cli_toolsets_uses_profile_home_not_parent_config(monkeypatch, tmp_path):
     root = tmp_path / ".hermes"
     profile = root / "profiles" / "elias"

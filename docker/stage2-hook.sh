@@ -225,6 +225,157 @@ tree_has_non_hermes_owner() {
     find "$target" \( ! -user hermes -o ! -group hermes \) -print -quit 2>/dev/null | grep -q .
 }
 
+repair_kanban_task_logs() {
+    hermes_uid="$(id -u hermes 2>/dev/null || true)"
+    hermes_gid="$(id -g hermes 2>/dev/null || true)"
+    [ -n "$hermes_uid" ] && [ -n "$hermes_gid" ] || return 0
+    for log_root in "$HERMES_HOME/kanban/logs" "$HERMES_HOME/kanban/boards"/*/logs; do
+        [ -d "$log_root" ] || continue
+        if refuse_symlinked_path "kanban task-log repair" "$log_root"; then
+            continue
+        fi
+        find "$log_root" -maxdepth 1 -type f -name 't_????????.log' | while IFS= read -r task_log; do
+            basename "$task_log" | grep -Eq '^t_[0-9a-f]{8}\.log$' || continue
+            python3 - "$HERMES_HOME" "$task_log" <<'PY' 2>/dev/null || true
+import os, pathlib, pwd, re, stat, sys
+root = pathlib.Path(sys.argv[1]).absolute()
+p = pathlib.Path(sys.argv[2]).absolute()
+try:
+    rel = p.relative_to(root).parts
+except ValueError:
+    raise SystemExit(0)
+name = rel[-1] if rel else ""
+if not re.fullmatch(r"t_[0-9a-f]{8}\.log", name):
+    raise SystemExit(0)
+if not ((len(rel) == 3 and rel[:2] == ("kanban", "logs")) or (len(rel) == 5 and rel[0] == "kanban" and rel[1] == "boards" and rel[3] == "logs")):
+    raise SystemExit(0)
+def open_dir_fd(root, parts):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise SystemExit(0)
+            nfd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd); fd = nfd
+        out = fd; fd = -1; return out
+    finally:
+        if fd >= 0: os.close(fd)
+dir_fd = open_dir_fd(root, rel[:-1])
+try:
+    fd = os.open(rel[-1], os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): raise SystemExit(0)
+        ent = pwd.getpwnam("hermes")
+        os.fchown(fd, ent.pw_uid, ent.pw_gid)
+        os.fchmod(fd, (st.st_mode | 0o600) & ~0o022)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PY
+        done
+    done
+}
+
+repair_kanban_task_logs
+
+repair_profile_auth_and_logs() {
+    for profile_dir in "$HERMES_HOME/profiles"/*; do
+        [ -d "$profile_dir" ] || continue
+        if refuse_symlinked_path "profile auth/log repair" "$profile_dir"; then
+            continue
+        fi
+        auth_file="$profile_dir/auth.json"
+        if [ -f "$auth_file" ] && ! refuse_symlinked_path "profile auth repair" "$auth_file"; then
+            python3 - "$HERMES_HOME" "$auth_file" <<'PY' 2>/dev/null || true
+import os, pathlib, pwd, stat, sys
+root = pathlib.Path(sys.argv[1]).absolute()
+p = pathlib.Path(sys.argv[2]).absolute()
+try:
+    rel = p.relative_to(root).parts
+except ValueError:
+    raise SystemExit(0)
+if not (len(rel) == 3 and rel[0] == "profiles" and rel[2] == "auth.json"):
+    raise SystemExit(0)
+def open_dir_fd(root, parts):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}: raise SystemExit(0)
+            nfd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd); fd = nfd
+        out = fd; fd = -1; return out
+    finally:
+        if fd >= 0: os.close(fd)
+dir_fd = open_dir_fd(root, rel[:-1])
+try:
+    fd = os.open(rel[-1], os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): raise SystemExit(0)
+        ent = pwd.getpwnam("hermes")
+        os.fchown(fd, ent.pw_uid, ent.pw_gid)
+        os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PY
+        fi
+        logs_dir="$profile_dir/logs"
+        if [ -d "$logs_dir" ] && ! refuse_symlinked_path "profile log repair" "$logs_dir"; then
+            for log_file in agent.log errors.log gateway.log gui.log; do
+                profile_log="$logs_dir/$log_file"
+                if [ -f "$profile_log" ] && ! refuse_symlinked_path "profile log repair" "$profile_log"; then
+                    python3 - "$HERMES_HOME" "$profile_log" <<'PY' 2>/dev/null || true
+import os, pathlib, pwd, stat, sys
+root = pathlib.Path(sys.argv[1]).absolute()
+p = pathlib.Path(sys.argv[2]).absolute()
+try:
+    rel = p.relative_to(root).parts
+except ValueError:
+    raise SystemExit(0)
+if not (len(rel) == 4 and rel[0] == "profiles" and rel[2] == "logs" and rel[3] in {"agent.log", "errors.log", "gateway.log", "gui.log"}):
+    raise SystemExit(0)
+def open_dir_fd(root, parts):
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}: raise SystemExit(0)
+            nfd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd); fd = nfd
+        out = fd; fd = -1; return out
+    finally:
+        if fd >= 0: os.close(fd)
+dir_fd = open_dir_fd(root, rel[:-1])
+try:
+    fd = os.open(rel[-1], os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode): raise SystemExit(0)
+        ent = pwd.getpwnam("hermes")
+        os.fchown(fd, ent.pw_uid, ent.pw_gid)
+        os.fchmod(fd, (st.st_mode | 0o600) & ~0o022)
+    finally:
+        os.close(fd)
+finally:
+    os.close(dir_fd)
+PY
+                fi
+            done
+        fi
+    done
+}
+
+repair_profile_auth_and_logs
+
 needs_chown=false
 if [ "$(stat -c %u "$HERMES_HOME" 2>/dev/null)" != "$actual_hermes_uid" ]; then
     needs_chown=true

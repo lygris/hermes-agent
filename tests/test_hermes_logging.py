@@ -85,6 +85,93 @@ class TestSetupLogging:
         assert len(agent_handlers) == 1
         assert agent_handlers[0].level == logging.INFO
 
+    def test_root_logging_repairs_exact_profile_log_owner(self, hermes_home, monkeypatch):
+        monkeypatch.setattr(hermes_logging, "_runtime_hermes_ids", lambda: (10000, 10000))
+        monkeypatch.setattr(hermes_logging.os, "geteuid", lambda: 0, raising=False)
+        chowns: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            hermes_logging.os,
+            "fchown",
+            lambda fd, uid, gid: chowns.append((uid, gid)),
+        )
+
+        hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        assert chowns.count((10000, 10000)) >= 2
+        assert not ((hermes_home / "logs" / "agent.log").stat().st_mode & 0o022)
+
+    def test_root_logging_refuses_symlinked_home_path(self, tmp_path, monkeypatch):
+        real_home = tmp_path / "real-home"
+        real_home.mkdir()
+        linked_home = tmp_path / "linked-home"
+        try:
+            linked_home.symlink_to(real_home, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("directory symlinks are not available on this platform")
+        monkeypatch.setattr(hermes_logging, "_runtime_hermes_ids", lambda: (10000, 10000))
+        monkeypatch.setattr(hermes_logging.os, "geteuid", lambda: 0, raising=False)
+        chowns: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            hermes_logging.os,
+            "fchown",
+            lambda fd, uid, gid: chowns.append((uid, gid)),
+        )
+
+        with pytest.raises(OSError):
+            hermes_logging.setup_logging(hermes_home=linked_home)
+
+        assert chowns == []
+
+    def test_root_logging_refuses_symlinked_logs_dir(self, tmp_path, monkeypatch):
+        hermes_home = tmp_path / "home"
+        real_logs = tmp_path / "real-logs"
+        hermes_home.mkdir()
+        real_logs.mkdir()
+        try:
+            (hermes_home / "logs").symlink_to(real_logs, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            pytest.skip("directory symlinks are not available on this platform")
+        monkeypatch.setattr(hermes_logging, "_runtime_hermes_ids", lambda: (10000, 10000))
+        monkeypatch.setattr(hermes_logging.os, "geteuid", lambda: 0, raising=False)
+        chowns: list[tuple[int, int]] = []
+        monkeypatch.setattr(
+            hermes_logging.os,
+            "fchown",
+            lambda fd, uid, gid: chowns.append((uid, gid)),
+        )
+
+        with pytest.raises(OSError):
+            hermes_logging.setup_logging(hermes_home=hermes_home)
+
+        assert chowns == []
+
+    def test_root_logging_fails_closed_on_intermediate_parent_swap(self, tmp_path, monkeypatch):
+        root = tmp_path / "hermes"
+        profile_home = root / "profiles" / "work"
+        (profile_home / "logs").mkdir(parents=True)
+        attacker = tmp_path / "attacker"
+        attacker.mkdir()
+        monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+        monkeypatch.setattr(hermes_logging, "_runtime_hermes_ids", lambda: (10000, 10000))
+        monkeypatch.setattr(hermes_logging.os, "geteuid", lambda: 0, raising=False)
+        real_root_and_rel = hermes_logging._profile_log_root_and_rel
+
+        def swap_profiles(path: Path, home: Path):
+            result = real_root_and_rel(path, home)
+            if result is not None and (root / "profiles").is_dir():
+                (root / "profiles").rename(root / "profiles-real")
+                (root / "profiles").symlink_to(attacker, target_is_directory=True)
+            return result
+
+        chowns: list[tuple[int, int]] = []
+        monkeypatch.setattr(hermes_logging, "_profile_log_root_and_rel", swap_profiles)
+        monkeypatch.setattr(hermes_logging.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+
+        with pytest.raises(OSError):
+            hermes_logging.setup_logging(hermes_home=profile_home)
+
+        assert chowns == []
+
 
     def test_idempotent_no_duplicate_handlers(self, hermes_home):
         hermes_logging.setup_logging(hermes_home=hermes_home)
