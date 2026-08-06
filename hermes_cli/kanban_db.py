@@ -9350,6 +9350,51 @@ def _running_as_root() -> bool:
     return get_euid() == 0
 
 
+def _open_dir_fd_from_root(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` via openat, O_DIRECTORY, O_NOFOLLOW each hop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise OSError(f"invalid path component: {part!r}")
+            next_fd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        out = fd
+        fd = -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _worker_log_root_and_rel(log_path: Path) -> Optional[tuple[Path, tuple[str, ...]]]:
+    """Return trusted kanban root + relative task-log path, or ``None``."""
+    if not _looks_like_worker_task_log(log_path):
+        return None
+    try:
+        root = kanban_home().absolute()
+    except Exception:
+        return None
+    path_abs = log_path.absolute()
+    try:
+        rel = path_abs.relative_to(root)
+    except ValueError:
+        return None
+    if len(rel.parts) == 3 and rel.parts[:2] == ("kanban", "logs"):
+        return root, rel.parts
+    if (
+        len(rel.parts) == 5
+        and rel.parts[0] == "kanban"
+        and rel.parts[1] == "boards"
+        and rel.parts[3] == "logs"
+    ):
+        return root, rel.parts
+    return None
+
+
 def _open_worker_log_for_append(log_path: Path):
     """Open a worker log for append and make root-created logs appendable.
 
@@ -9364,8 +9409,18 @@ def _open_worker_log_for_append(log_path: Path):
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
-    fd = os.open(str(log_path), flags, 0o644)
+    root_rel = _worker_log_root_and_rel(log_path) if _running_as_root() else None
+    root_fd: Optional[int] = None
+    fd: Optional[int] = None
+    if _running_as_root() and root_rel is None:
+        raise OSError(f"refusing root worker-log open outside confined path: {log_path}")
     try:
+        if root_rel is not None:
+            root, rel = root_rel
+            root_fd = _open_dir_fd_from_root(root, rel[:-1])
+            fd = os.open(rel[-1], flags, 0o644, dir_fd=root_fd)
+        else:
+            fd = os.open(str(log_path), flags, 0o644)
         if _running_as_root() and _looks_like_worker_task_log(log_path):
             ids = _runtime_hermes_ids()
             if ids is not None:
@@ -9381,10 +9436,16 @@ def _open_worker_log_for_append(log_path: Path):
                     os.fchmod(fd, safe_mode)
             except OSError as exc:
                 _log.debug("kanban worker: chmod log %s skipped (%s)", log_path, exc)
-        return os.fdopen(fd, "ab")
+        out = os.fdopen(fd, "ab")
+        fd = None
+        return out
     except Exception:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
         raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def _rotate_worker_log(

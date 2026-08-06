@@ -160,17 +160,53 @@ def _running_as_root() -> bool:
 
 def _profile_log_path_is_confined(path: Path, home: Path) -> bool:
     """Allow ownership repair only for exact Hermes profile log files."""
+    return _profile_log_root_and_rel(path, home) is not None
+
+
+def _profile_log_root_and_rel(path: Path, home: Path) -> Optional[tuple[Path, tuple[str, ...]]]:
+    """Return trusted Hermes root + relative profile-log path, or ``None``."""
     if path.name not in {"agent.log", "errors.log", "gateway.log", "gui.log"}:
-        return False
-    path_abs = path.absolute()
-    home_abs = home.absolute()
+        return None
     try:
-        rel = path_abs.relative_to(home_abs)
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root().absolute()
+    except Exception:
+        root = home.absolute()
+    path_abs = path.absolute()
+    try:
+        rel = path_abs.relative_to(root)
     except ValueError:
-        return False
-    if len(rel.parts) != 2 or rel.parts[0] != "logs":
-        return False
-    return True
+        return None
+    if len(rel.parts) == 2 and rel.parts[0] == "logs":
+        return root, rel.parts
+    if (
+        len(rel.parts) == 4
+        and rel.parts[0] == "profiles"
+        and rel.parts[2] == "logs"
+    ):
+        return root, rel.parts
+    return None
+
+
+def _open_dir_fd_from_root(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` via openat, O_DIRECTORY, O_NOFOLLOW each hop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise OSError(f"invalid path component: {part!r}")
+            next_fd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        out = fd
+        fd = -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _open_profile_log_fd_if_root(path: Path, home: Path) -> Optional[int]:
@@ -182,22 +218,23 @@ def _open_profile_log_fd_if_root(path: Path, home: Path) -> Optional[int]:
     with O_NOFOLLOW, then hand that fd to the logging handler. Parent dirs are
     also opened with O_NOFOLLOW to avoid profile-controlled symlink swaps.
     """
-    if not _running_as_root() or not _profile_log_path_is_confined(path, home):
+    root_rel = _profile_log_root_and_rel(path, home)
+    if not _running_as_root() or root_rel is None:
         return None
     ids = _runtime_hermes_ids()
     if ids is None:
         return None
     uid, gid = ids
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    directory = getattr(os, "O_DIRECTORY", 0)
-    home_fd: Optional[int] = None
+    root, rel = root_rel
+    parent_parts = rel[:-1]
+    filename = rel[-1]
     logs_fd: Optional[int] = None
     fd: Optional[int] = None
     try:
-        home_fd = os.open(str(home), os.O_RDONLY | directory | nofollow)
-        logs_fd = os.open("logs", os.O_RDONLY | directory | nofollow, dir_fd=home_fd)
+        logs_fd = _open_dir_fd_from_root(root, parent_parts)
         fd = os.open(
-            path.name,
+            filename,
             os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow,
             0o600,
             dir_fd=logs_fd,
@@ -218,12 +255,11 @@ def _open_profile_log_fd_if_root(path: Path, home: Path) -> Optional[int]:
                 os.close(fd)
             except OSError:
                 pass
-        for open_fd in (logs_fd, home_fd):
-            if open_fd is not None:
-                try:
-                    os.close(open_fd)
-                except OSError:
-                    pass
+        if logs_fd is not None:
+            try:
+                os.close(logs_fd)
+            except OSError:
+                pass
 
 
 def _ensure_profile_log_dir(home: Path, log_dir: Path) -> None:
@@ -231,16 +267,26 @@ def _ensure_profile_log_dir(home: Path, log_dir: Path) -> None:
     if not _running_as_root():
         log_dir.mkdir(parents=True, exist_ok=True)
         return
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
-    directory = getattr(os, "O_DIRECTORY", 0)
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root().absolute()
+    except Exception:
+        root = home.absolute()
+    try:
+        home_rel = home.absolute().relative_to(root)
+    except ValueError:
+        raise OSError(f"refusing root profile log dir outside Hermes root: {log_dir}")
     home_fd: Optional[int] = None
     logs_fd: Optional[int] = None
     try:
-        home_fd = os.open(str(home), os.O_RDONLY | directory | nofollow)
+        home_fd = _open_dir_fd_from_root(root, home_rel.parts)
         try:
             os.mkdir("logs", 0o700, dir_fd=home_fd)
         except FileExistsError:
             pass
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        directory = getattr(os, "O_DIRECTORY", 0)
         logs_fd = os.open("logs", os.O_RDONLY | directory | nofollow, dir_fd=home_fd)
     finally:
         for fd in (logs_fd, home_fd):

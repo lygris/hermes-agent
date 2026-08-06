@@ -67,3 +67,38 @@ def test_root_auth_store_save_refuses_symlinked_profile_path(monkeypatch, tmp_pa
         auth._save_auth_store({"providers": {}})
 
     assert chowns == []
+
+
+def test_root_auth_store_save_fails_closed_on_intermediate_parent_swap(
+    monkeypatch, tmp_path
+):
+    import pytest
+    from hermes_cli import auth
+
+    root = tmp_path / "hermes"
+    profile_home = root / "profiles" / "work"
+    profile_home.mkdir(parents=True)
+    attacker = tmp_path / "attacker"
+    attacker.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    monkeypatch.setattr(auth, "get_hermes_home", lambda: profile_home)
+    monkeypatch.setattr("hermes_constants.get_default_hermes_root", lambda: root)
+    monkeypatch.setattr(auth, "_runtime_hermes_ids", lambda: (10000, 10000))
+    monkeypatch.setattr(auth.os, "geteuid", lambda: 0, raising=False)
+    real_root_and_rel = auth._auth_store_root_and_rel
+
+    def swap_profiles(path: Path):
+        result = real_root_and_rel(path)
+        if result is not None and (root / "profiles").is_dir():
+            (root / "profiles").rename(root / "profiles-real")
+            (root / "profiles").symlink_to(attacker, target_is_directory=True)
+        return result
+
+    chowns: list[tuple[int, int]] = []
+    monkeypatch.setattr(auth, "_auth_store_root_and_rel", swap_profiles)
+    monkeypatch.setattr(auth.os, "fchown", lambda fd, uid, gid: chowns.append((uid, gid)))
+
+    with pytest.raises(OSError):
+        auth._save_auth_store({"providers": {}})
+
+    assert chowns == []

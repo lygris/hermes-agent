@@ -134,8 +134,11 @@ def test_stage2_repairs_only_task_shaped_kanban_logs(stage2_text: str) -> None:
     assert 'for log_root in "$HERMES_HOME/kanban/logs" "$HERMES_HOME/kanban/boards"/*/logs; do' in stage2_text
     assert "find \"$log_root\" -maxdepth 1 -type f -name 't_????????.log'" in stage2_text
     assert "grep -Eq '^t_[0-9a-f]{8}\\.log$'" in stage2_text
-    assert 'chown hermes:hermes "$task_log"' in stage2_text
-    assert 'chmod u+rw,go-w "$task_log"' in stage2_text
+    assert 'os.open(rel[-1], os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), dir_fd=dir_fd)' in stage2_text
+    assert 'os.fchown(fd, ent.pw_uid, ent.pw_gid)' in stage2_text
+    assert 'os.fchmod(fd, (st.st_mode | 0o600) & ~0o022)' in stage2_text
+    assert 'chown hermes:hermes "$task_log"' not in stage2_text
+    assert 'chmod u+rw,go-w "$task_log"' not in stage2_text
     assert 'chmod -R' not in stage2_text
 
 

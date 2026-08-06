@@ -994,32 +994,19 @@ def _running_as_root() -> bool:
     return get_euid() == 0
 
 
-def _path_has_symlink_component(path: Path, stop: Path) -> bool:
-    """Return True if ``path`` or any parent below ``stop`` is a symlink."""
-    try:
-        cur = path
-        stop_abs = stop.absolute()
-        while True:
-            if cur.is_symlink():
-                return True
-            if cur.absolute() == stop_abs:
-                return False
-            parent = cur.parent
-            if parent == cur:
-                return False
-            cur = parent
-    except OSError:
-        return True
-
-
 def _auth_store_path_is_confined(path: Path) -> bool:
     """Allow ownership repair only for exact Hermes auth-store locations."""
+    return _auth_store_root_and_rel(path) is not None
+
+
+def _auth_store_root_and_rel(path: Path) -> Optional[tuple[Path, tuple[str, ...]]]:
+    """Return trusted Hermes root + relative auth path, or ``None``."""
     if path.name != "auth.json":
-        return False
+        return None
     try:
         from hermes_constants import get_default_hermes_root
 
-        roots = [get_hermes_home(), get_default_hermes_root()]
+        roots = [get_default_hermes_root()]
     except Exception:
         roots = [get_hermes_home()]
     path_abs = path.absolute()
@@ -1030,14 +1017,34 @@ def _auth_store_path_is_confined(path: Path) -> bool:
         except ValueError:
             continue
         if rel.parts == ("auth.json",):
-            return not _path_has_symlink_component(path_abs, root_abs)
+            return (root_abs, rel.parts)
         if (
             len(rel.parts) == 3
             and rel.parts[0] == "profiles"
             and rel.parts[2] == "auth.json"
         ):
-            return not _path_has_symlink_component(path_abs, root_abs)
-    return False
+            return (root_abs, rel.parts)
+    return None
+
+
+def _open_dir_fd_from_root(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` via openat, O_DIRECTORY, O_NOFOLLOW each hop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise OSError(f"invalid path component: {part!r}")
+            next_fd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        out = fd
+        fd = -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
 
 
 def _prepare_auth_store_temp_fd_if_root(auth_file: Path, fd: int) -> None:
@@ -1074,17 +1081,20 @@ def _save_auth_store_root_secure(auth_file: Path, payload: str) -> Optional[Path
     file descriptor or the already-open parent directory descriptor; no
     path-based chown/chmod and no symlink-preserving replace are used.
     """
-    if not _running_as_root() or not _auth_store_path_is_confined(auth_file):
+    root_rel = _auth_store_root_and_rel(auth_file)
+    if not _running_as_root() or root_rel is None:
         return None
     if not hasattr(os, "O_NOFOLLOW"):
         raise OSError("refusing root auth-store write without O_NOFOLLOW support")
 
+    root, rel = root_rel
+    parent_parts = rel[:-1]
+    filename = rel[-1]
     tmp_name = f"{auth_file.name}.tmp.{os.getpid()}.{uuid.uuid4().hex}"
     dir_fd: Optional[int] = None
     fd: Optional[int] = None
     try:
-        flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_NOFOLLOW
-        dir_fd = os.open(str(auth_file.parent), flags)
+        dir_fd = _open_dir_fd_from_root(root, parent_parts)
         fd = os.open(
             tmp_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -1097,7 +1107,7 @@ def _save_auth_store_root_secure(auth_file: Path, payload: str) -> Optional[Path
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp_name, auth_file.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         os.fsync(dir_fd)
         return auth_file
     finally:
