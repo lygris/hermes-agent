@@ -848,6 +848,17 @@ class TestTaskRpcHandlers:
         assert task["status"]["state"] == "TASK_STATE_COMPLETED"
         assert protocol.extract_text(task["artifacts"][0]) == "answer"
 
+    @pytest.mark.parametrize("configuration", [["bad"], "bad", 7, True])
+    def test_message_send_rejects_malformed_configuration(self, configuration):
+        adapter = _bare_adapter()
+        resp = adapter._rpc_message_send(1, {
+            "configuration": configuration,
+            "message": protocol.text_message(protocol.ROLE_USER, "hello", context_id="ctx-bad-config"),
+        }, "peer")
+
+        assert resp["error"]["code"] == protocol.ERR_INVALID_PARAMS
+        assert adapter.tasks.list(context_id="ctx-bad-config")[0] == []
+
     def test_tasks_cancel_resets_turns_for_context(self):
         """Cancel must reset anti-loop turns for the task's CONTEXT (the old
         code passed the task_id into a context-keyed map — silent no-op)."""
@@ -1584,6 +1595,54 @@ class TestMultiAgentRouting:
         assert adapter._route_for_path("/infra/.well-known/agent-card.json")["agent"]["profile"] == "infra"
         assert adapter._agents[""]["local"] is True
 
+    @pytest.mark.parametrize("bad_profile", ["../work", "work/../infra", "work.profile", "root", ""])
+    def test_served_agents_file_rejects_unsafe_profile_names(self, monkeypatch, tmp_path, caplog, bad_profile):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        served_file = tmp_path / "served-agents.json"
+        served_file.write_text(json.dumps({"work": {"profile": bad_profile}}), encoding="utf-8")
+        monkeypatch.setenv("A2A_SERVED_AGENTS_FILE", str(served_file))
+        monkeypatch.setattr(A2AAdapter, "_load_global_a2a_config", lambda self: {})
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+        assert "invalid profile" in caplog.text
+
+    def test_config_served_agents_rejects_traversal_profile(self, monkeypatch, caplog):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        monkeypatch.setattr(
+            A2AAdapter,
+            "_load_global_a2a_config",
+            lambda self: {"a2a_served_agents": {"bad": {"profile": "../../default"}}},
+        )
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+
+        assert set(adapter._agents) == {""}
+        assert "invalid profile" in caplog.text
+
+    def test_non_default_profile_home_must_stay_beneath_profiles_root(self, monkeypatch, tmp_path, caplog):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        profiles_root = tmp_path / "profiles"
+        monkeypatch.setattr("hermes_cli.profiles._get_profiles_root", lambda: profiles_root)
+        monkeypatch.setattr("hermes_cli.profiles.get_profile_dir", lambda name: tmp_path / "escape")
+        caplog.set_level("WARNING")
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"work": {"profile": "work"}}
+        }))
+
+        assert set(adapter._agents) == {""}
+        assert "outside profiles root" in caplog.text
+
     def test_explicit_extra_agents_take_precedence_over_served_agents_file(self, monkeypatch, tmp_path):
         from plugins.platforms.a2a.adapter import A2AAdapter
         from gateway.config import PlatformConfig
@@ -1835,6 +1894,57 @@ class TestMultiAgentRouting:
         assert rec is not None
         assert rec["state"] == protocol.STATE_COMPLETED
         assert rec["reply"] == "work done"
+
+    def test_root_return_immediately_returns_working_then_completes(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True))
+        started = threading.Event()
+        release = threading.Event()
+        captured = {}
+
+        async def fake_handle_message(event):
+            captured["chat_id"] = event.source.chat_id
+            captured["user_id"] = event.source.user_id
+            captured["message_id"] = event.message_id
+            started.set()
+            assert await asyncio.to_thread(release.wait, 5)
+            await adapter.send(event.source.chat_id, "root done", metadata={"notify": True})
+
+        adapter.handle_message = fake_handle_message  # type: ignore
+        adapter._message_handler = object()
+
+        async def run():
+            adapter._loop = asyncio.get_running_loop()
+            resp = await asyncio.to_thread(adapter._rpc_message_send, 1, {
+                "configuration": {"returnImmediately": True},
+                "message": protocol.text_message(protocol.ROLE_USER, "do slow local work", context_id="ctx-root-ri"),
+            }, "peer-root")
+            task = resp["result"]
+            assert task["status"]["state"] == protocol.STATE_WORKING
+            assert await asyncio.to_thread(started.wait, 5)
+            rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(adapter._agents[""]), peer="peer-root")
+            assert rec is not None
+            assert rec["state"] == protocol.STATE_WORKING
+            assert captured["chat_id"] == "ctx-root-ri"
+            assert captured["user_id"] == "peer-root"
+            assert captured["message_id"] == task["id"]
+
+            release.set()
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(adapter._agents[""]), peer="peer-root")
+                assert rec is not None
+                if rec["state"] == protocol.STATE_COMPLETED:
+                    break
+                await asyncio.sleep(0.01)
+            rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(adapter._agents[""]), peer="peer-root")
+            assert rec is not None
+            assert rec["state"] == protocol.STATE_COMPLETED
+            assert rec["reply"] == "root done"
+
+        asyncio.run(run())
 
     def test_work_profile_return_immediately_false_stays_synchronous(self):
         from plugins.platforms.a2a.adapter import A2AAdapter
@@ -2264,6 +2374,103 @@ class TestV1SpecRegressionFixes:
             resp = await asyncio.to_thread(_post_json, base + "/", {
                 "jsonrpc": "2.0", "id": "bad", "method": "GetTask", "params": []})
             assert resp["error"]["code"] == protocol.ERR_INVALID_PARAMS
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("configuration", [["bad"], "bad", 7, True])
+    def test_live_message_send_rejects_malformed_configuration(self, monkeypatch, configuration):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        adapter, base = _make_live_adapter(monkeypatch)
+
+        async def run():
+            assert await adapter.connect() is True
+            body = _send_body("hello", ctx="ctx-live-bad-config", extra_params={"configuration": configuration})
+            resp = await asyncio.to_thread(_post_json, base + "/", body)
+            assert resp["error"]["code"] == protocol.ERR_INVALID_PARAMS
+            assert adapter.tasks.list(context_id=body["params"]["message"]["contextId"])[0] == []
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
+    def test_v1_root_return_immediately_returns_promptly_and_completes(self, monkeypatch):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        started = threading.Event()
+        adapter, base = _make_live_adapter(
+            monkeypatch,
+            reply_fn=lambda e: (started.set(), None)[1],
+        )
+
+        async def run():
+            assert await adapter.connect() is True
+            body = _send_body("do slow root v1", ctx="ctx-root-v1", extra_params={
+                "configuration": {"returnImmediately": True},
+            })
+            body["method"] = "SendMessage"
+            started_at = time.monotonic()
+            resp = await asyncio.to_thread(_post_json, base + "/", body, {"A2A-Version": "1.0"})
+            elapsed = time.monotonic() - started_at
+
+            assert elapsed < 0.75
+            task = resp["result"]["task"]
+            assert task["status"]["state"] == protocol.STATE_WORKING
+            assert started.wait(timeout=5)
+            rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(adapter._agents[""]), peer="ip:127.0.0.1")
+            assert rec is not None
+            assert rec["state"] == protocol.STATE_WORKING
+
+            await adapter.send("ctx-root-v1", "root v1 done", metadata={"notify": True})
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                get_resp = await asyncio.to_thread(_post_json, base + "/", {
+                    "jsonrpc": "2.0", "id": "2", "method": "GetTask",
+                    "params": {"id": task["id"]},
+                }, {"A2A-Version": "1.0"})
+                if get_resp["result"]["status"]["state"] == protocol.STATE_COMPLETED:
+                    assert protocol.extract_text(get_resp["result"]["artifacts"][0]) == "root v1 done"
+                    break
+                await asyncio.sleep(0.01)
+            else:
+                raise AssertionError("returnImmediately background task did not complete")
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
+    def test_root_return_immediately_cancel_preserves_terminal_state(self, monkeypatch):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        started = threading.Event()
+        adapter, base = _make_live_adapter(
+            monkeypatch,
+            reply_fn=lambda e: (started.set(), None)[1],
+        )
+
+        async def run():
+            assert await adapter.connect() is True
+            resp = await asyncio.to_thread(_post_json, base + "/", _send_body(
+                "cancel me", ctx="ctx-root-cancel", extra_params={
+                    "configuration": {"returnImmediately": True},
+                }))
+            task = resp["result"]
+            assert task["status"]["state"] == protocol.STATE_WORKING
+            assert started.wait(timeout=5)
+
+            cancel = await asyncio.to_thread(_post_json, base + "/", {
+                "jsonrpc": "2.0", "id": "2", "method": "tasks/cancel",
+                "params": {"taskId": task["id"]},
+            })
+            assert cancel["result"]["status"]["state"] == protocol.STATE_CANCELED
+            await adapter.send("ctx-root-cancel", "too late", metadata={"notify": True})
+
+            subscribe = _SSECapture()
+            adapter._rpc_tasks_subscribe(subscribe, 3, {"taskId": task["id"]}, peer="ip:127.0.0.1", agent=adapter._agents[""])
+            states = [p["statusUpdate"]["status"]["state"] for p in subscribe.sse_payloads() if "statusUpdate" in p]
+            assert states[-1] == protocol.STATE_CANCELED
+            rec = adapter.tasks.get(task["id"], *adapter._scope_for_agent(adapter._agents[""]), peer="ip:127.0.0.1")
+            assert rec is not None
+            assert rec["state"] == protocol.STATE_CANCELED
             await adapter.disconnect()
 
         asyncio.run(run())

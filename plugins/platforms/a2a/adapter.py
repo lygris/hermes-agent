@@ -109,13 +109,49 @@ def _join_url(base: str, prefix: str) -> str:
 def _active_profile_name() -> str:
     try:
         from hermes_cli.profiles import get_active_profile_name
-        return get_active_profile_name() or "default"
+        return _normalize_profile_id(get_active_profile_name() or "default")
     except Exception:
-        return os.getenv("HERMES_PROFILE", "default") or "default"
+        try:
+            return _normalize_profile_id(os.getenv("HERMES_PROFILE", "default") or "default")
+        except Exception:
+            logger.warning("A2A: invalid active profile name; falling back to default", exc_info=True)
+            return "default"
+
+
+def _normalize_profile_id(profile: Any) -> str:
+    """Normalize and validate a profile identifier before path resolution.
+
+    Reuses the canonical Hermes profile-name rules so A2A served-agent config
+    cannot smuggle path separators, traversal, or mixed-case aliases into
+    profile homes.  The built-in ``default`` alias is the only profile that may
+    resolve outside the named-profiles root.
+    """
+    from hermes_cli.profiles import (
+        _get_profiles_root,
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    if not isinstance(profile, str):
+        raise ValueError("profile must be a string")
+    canon = normalize_profile_name(profile)
+    validate_profile_name(canon)
+    if canon != "default":
+        profiles_root = _get_profiles_root().resolve()
+        profile_home = get_profile_dir(canon).resolve(strict=False)
+        try:
+            profile_home.relative_to(profiles_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"profile {canon!r} resolves outside profiles root"
+            ) from exc
+    return canon
 
 
 def _profile_home(profile: str) -> Optional[str]:
     try:
+        profile = _normalize_profile_id(profile)
         from hermes_cli.profiles import get_profile_dir
         return str(get_profile_dir(profile))
     except Exception:
@@ -125,7 +161,8 @@ def _profile_home(profile: str) -> Optional[str]:
                 return str(get_hermes_home())
             except Exception:
                 return None
-        return os.path.expanduser(f"~/.hermes/profiles/{profile}")
+        logger.warning("A2A: refusing unsafe profile home for %r", profile, exc_info=True)
+        return None
 
 def _safe_context_slug(value: str, max_len: int = 96) -> str:
     """Sanitize attacker-provided context ids before using in session titles."""
@@ -587,15 +624,16 @@ class A2AAdapter(BasePlatformAdapter):
                 if fail_closed_on_invalid:
                     invalid_from_file = True
                 continue
-            profile_raw = val.get("profile", slug)
+            profile_raw = val.get("profile") if "profile" in val else slug
             if fail_closed_on_invalid and not isinstance(profile_raw, str):
                 invalid_from_file = True
                 logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has malformed profile", slug)
                 continue
-            profile = str(profile_raw or slug).strip()
-            if fail_closed_on_invalid and not profile:
-                invalid_from_file = True
-                logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has empty profile", slug)
+            try:
+                profile = _normalize_profile_id(str(profile_raw))
+            except ValueError as exc:
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with invalid profile: %s", slug, exc)
                 continue
             path = "/" + path_segment
             toolsets = val.get("advertised_toolsets") or val.get("toolsets") or val.get("capabilities") or []
@@ -608,7 +646,7 @@ class A2AAdapter(BasePlatformAdapter):
                 invalid_from_file = True
                 logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has malformed capabilities", slug)
                 continue
-            local = bool(val.get("local")) or profile in ("", "default", self._active_profile)
+            local = bool(val.get("local")) or profile in ("default", self._active_profile)
             tenant = str(val.get("tenant") or slug).strip()
             if tenant:
                 if tenant in tenants:
@@ -838,6 +876,18 @@ class A2AAdapter(BasePlatformAdapter):
         return cfg.get("returnImmediately") is True
 
     @staticmethod
+    def _configuration_error(params: dict) -> Optional[dict]:
+        cfg = params.get("configuration") if isinstance(params, dict) else None
+        if cfg is None:
+            return None
+        if not isinstance(cfg, dict):
+            return A2AAdapter._task_error(
+                protocol.ERR_INVALID_PARAMS,
+                "params.configuration must be an object",
+            )
+        return None
+
+    @staticmethod
     def _normalize_terminal_reply(state: str, reply: str) -> tuple[str, str]:
         """Redact outbound text and map leading terminal markers to A2A states."""
         reply = security.redact_outbound(reply or "")
@@ -916,6 +966,10 @@ class A2AAdapter(BasePlatformAdapter):
             started=started,
         )
 
+    def _finalize_local_task_background(self, pending: dict) -> None:
+        state, reply = self._await_reply(pending)
+        self._finalize_task(pending, state, reply)
+
     # ── Inbound task handling ─────────────────────────────────────────────
 
     def _prepare_task(self, params: dict, peer: str, agent: Optional[dict] = None) -> tuple[Optional[dict], Optional[dict]]:
@@ -926,6 +980,9 @@ class A2AAdapter(BasePlatformAdapter):
         the future the caller must wait on. Runs on an HTTP worker thread.
         """
         agent = agent or self._agents[""]
+        config_error = self._configuration_error(params)
+        if config_error is not None:
+            return config_error, None
         text = protocol.extract_text(params)
         requested_task_id = protocol.extract_task_id(params)
         message_context_id = protocol.extract_context_id(params)
@@ -1061,7 +1118,7 @@ class A2AAdapter(BasePlatformAdapter):
             ), None
 
         self.tasks.set_state(task_id, protocol.STATE_WORKING)
-        return None, {
+        pending = {
             "task_id": task_id,
             "context_id": context_id,
             "peer": peer,
@@ -1069,6 +1126,20 @@ class A2AAdapter(BasePlatformAdapter):
             "created_iso": rec["created_iso"],
             "started": time.time(),
         }
+        if self._return_immediately(params):
+            threading.Thread(
+                target=self._finalize_local_task_background,
+                args=(pending,),
+                name=f"a2a-local-{task_id[:8]}",
+                daemon=True,
+            ).start()
+            return protocol.build_task(
+                task_id,
+                context_id,
+                protocol.STATE_WORKING,
+                created_at=rec["created_iso"],
+            ), None
+        return None, pending
 
     def _profile_state_db(self, profile: str) -> Optional[str]:
         home = _profile_home(profile)
