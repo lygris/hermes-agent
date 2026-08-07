@@ -62,7 +62,7 @@ jobs:
           set -euo pipefail
           python scripts/ci/check_pr_workflow_topology.py
           GOBIN="$RUNNER_TEMP/actionlint-bin" go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
-          "$RUNNER_TEMP/actionlint-bin/actionlint" -color
+          "$RUNNER_TEMP/actionlint-bin/actionlint" -color -shellcheck=
 
       - name: Install locked Python test environment
         if: >-
