@@ -25,7 +25,12 @@ from .shared_metrics_contract import (
 
 _PACKAGE_SCHEMA_VERSION = "hermes.shared_metrics.v1"
 _STORE_SCHEMA_VERSION = "1"
-_BUSY_TIMEOUT_MS = 250
+# Shared metrics writes are intentionally best-effort and small, but several
+# Hermes processes can record counters at the same time during relay/package
+# startup. Keep the writer wait long enough that a brief concurrent SQLite write
+# transaction does not drop metrics or make the cross-process contract flaky on
+# saturated CI runners.
+_BUSY_TIMEOUT_MS = 5_000
 _SCHEMA_BUSY_TIMEOUT_MS = 5_000
 _LOCAL_HISTORY_RETENTION_DAYS = 30
 
