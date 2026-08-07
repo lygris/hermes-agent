@@ -23,7 +23,6 @@ ci_review_files = _mod.ci_review_files
 
 DEFAULT = {
     "python": True,
-    "python_prod": True,
     "frontend": True,
     "docker_meta": True,
     "site": True,
@@ -31,16 +30,14 @@ DEFAULT = {
     "deps": True,
     "npm_lock": True,
     "mcp_catalog": False,
+    "a2a": True,
     "ci_review": True,
 }
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, docker_meta=False, ci_review=False, python_prod=None) -> dict[str, bool]:
-    # python_prod tracks python except for tests-only diffs; default it to
-    # python so the majority of cases don't need to spell it out.
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, a2a=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
     return {
         "python": python,
-        "python_prod": python if python_prod is None else python_prod,
         "frontend": frontend,
         "docker_meta": docker_meta,
         "site": site,
@@ -48,6 +45,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm
         "deps": deps,
         "npm_lock": npm_lock,
         "mcp_catalog": mcp_catalog,
+        "a2a": a2a,
         "ci_review": ci_review,
     }
 
@@ -71,22 +69,6 @@ CASES = {
     "unknown toplevel → python": (["Makefile"], _lanes(python=True)),
     "mixed docs+python → python": (["README.md", "agent/x.py"], _lanes(python=True, scan=True)),
     "mixed docs+frontend → frontend": (["README.md", "apps/x.tsx"], _lanes(frontend=True)),
-    # tests-only diffs: pytest lanes stay ON, product jobs (Desktop E2E,
-    # Docker) gate on python_prod and skip.
-    "tests-only → python without python_prod": (
-        ["tests/agent/test_foo.py", "tests/conftest.py"],
-        _lanes(python=True, python_prod=False, scan=True),
-    ),
-    "tests + prod source → both lanes": (
-        ["tests/agent/test_foo.py", "agent/x.py"],
-        _lanes(python=True, scan=True),
-    ),
-    # Runner infrastructure is NOT tests-only — a bad runner edit can mask
-    # real failures, so it keeps the conservative full lane set.
-    "test runner script → python_prod stays on": (
-        ["scripts/run_tests_parallel.py"],
-        _lanes(python=True, scan=True),
-    ),
     # Supply-chain lanes
     ".pth file → scan": (["evil.pth"], _lanes(python=True, scan=True)),
     "setup.py → scan": (["setup.py"], _lanes(python=True, scan=True)),
@@ -97,6 +79,14 @@ CASES = {
     "mcp_catalog.py → mcp_catalog": (
         ["hermes_cli/mcp_catalog.py"],
         _lanes(python=True, scan=True, mcp_catalog=True),
+    ),
+    "a2a plugin source → a2a validation": (
+        ["plugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a docs → site + a2a validation": (
+        ["website/docs/user-guide/messaging/a2a.md"],
+        _lanes(site=True, a2a=True),
     ),
     # CI-sensitive files require explicit review label.
     "eslint config → ci_review": (
@@ -127,22 +117,31 @@ CASES = {
         [".prettierrc"],
         _lanes(python=True, ci_review=True),
     ),
-    "workflow yml → ci_review (also fail-open all)": (
+    "workflow yml → ci_review + python only": (
         [".github/workflows/typecheck.yml"],
-        DEFAULT,
+        _lanes(python=True, ci_review=True),
     ),
-    "composite action → ci_review (also fail-open all)": (
+    "a2a workflow yml → ci_review + python + a2a": (
+        [".github/workflows/a2a-plugin.yml"],
+        _lanes(python=True, a2a=True, ci_review=True),
+    ),
+    "actionlint config → ci_review + python only": (
+        [".github/actionlint.yaml"],
+        _lanes(python=True, ci_review=True),
+    ),
+    "composite action → ci_review + python only": (
         [".github/actions/retry/action.yml"],
-        DEFAULT,
+        _lanes(python=True, ci_review=True),
     ),
     # Normal desktop source doesn't trigger ci_review.
     "desktop src → no ci_review": (
         ["apps/desktop/src/app.tsx"],
         _lanes(frontend=True),
     ),
-    # Fail open: CI-config / empty / blank diffs run everything.
-    ".github change → all": ([".github/workflows/tests.yml"], DEFAULT),
-    "action change → all": ([".github/actions/detect-changes/action.yml"], DEFAULT),
+    # CI config stays in the single always-on job/topology path, not product
+    # JS/docs/Docker lanes; empty/blank diffs still fail open to everything.
+    ".github change → python + ci_review": ([".github/workflows/tests.yml"], _lanes(python=True, ci_review=True)),
+    "action change → python + ci_review": ([".github/actions/detect-changes/action.yml"], _lanes(python=True, ci_review=True)),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }

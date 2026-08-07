@@ -19,7 +19,7 @@ concurrency:
 jobs:
   generate:
     name: "Generate slices"
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 10
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
@@ -48,7 +48,7 @@ jobs:
   test:
     name: Run tests slice ${{ matrix.slice.index }}/${{ inputs.slice_count }}
     needs: generate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -72,7 +72,7 @@ jobs:
           rg --version
 
       - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # 9.0.0
         with:
           # Pin the uv version: unpinned, setup-uv resolves "latest" by
           # fetching a manifest from raw.githubusercontent.com on EVERY job —
@@ -85,14 +85,15 @@ jobs:
           # time, but resolves from the warm cache instead of re-downloading
           # and re-building wheels.
           enable-cache: true
+          # setup-uv v9 changed prune-cache's default from true to false; keep
+          # the previous cache-size behavior for the self-hosted runner cache.
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock
 
       - name: Set up Python 3.11
-        uses: ./.github/actions/retry
-        with:
-          command: uv python install 3.11
+        run: uv python install 3.11
 
       - name: Install dependencies
         # `uv sync --locked` installs the exact pinned set from uv.lock (and
@@ -151,7 +152,7 @@ jobs:
   save-durations:
     needs: test
     if: needs.test.result == 'success' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 10
     steps:
       - name: Download all slice durations
@@ -175,13 +176,13 @@ jobs:
           "
 
       - name: Save merged duration cache
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: test_durations.json
           key: test-durations-${{ github.run_id }}
 
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, nesseth-org]
     timeout-minutes: 15
     steps:
       - name: Checkout code
@@ -202,7 +203,7 @@ jobs:
           rg --version
 
       - name: Install uv
-        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # 9.0.0
         with:
           # Pin the uv version: unpinned, setup-uv resolves "latest" by
           # fetching a manifest from raw.githubusercontent.com on EVERY job —
@@ -215,6 +216,9 @@ jobs:
           # time, but resolves from the warm cache instead of re-downloading
           # and re-building wheels.
           enable-cache: true
+          # setup-uv v9 changed prune-cache's default from true to false; keep
+          # the previous cache-size behavior for the self-hosted runner cache.
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             uv.lock

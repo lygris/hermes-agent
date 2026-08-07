@@ -9,10 +9,6 @@ booleans (one per lane) to ``$GITHUB_OUTPUT`` and stdout. The
 Lanes:
 
 * ``python``      — pytest / ruff / ty / footguns.
-* ``python_prod`` — Python changes OUTSIDE tests/ — gates jobs that ship or
-  run the product (Desktop E2E backend, Docker image) but never import the
-  test suite. A tests-only PR keeps ``python`` (pytest must run) while
-  skipping those product jobs.
 * ``docker_meta`` — Dockerfiles etc.
 * ``frontend``    — TS typecheck matrix + desktop build.
 * ``site``        — Docusaurus + generated skill docs.
@@ -20,6 +16,7 @@ Lanes:
 * ``deps``        — pyproject.toml dependency bounds check.
 * ``npm_lock``    — semantic package-lock.json diff PR comment.
 * ``mcp_catalog`` — bundled MCP catalog / installer review.
+* ``a2a``         — focused A2A plugin validation folded into the mirror gate.
 
 Docker is not a lane — it builds on push-to-main and release only,
 never per-PR.
@@ -27,7 +24,11 @@ never per-PR.
 Contract — *fail open, never closed*. We may run a lane we didn't need, but
 must never skip one a change could break:
 
-* An empty diff, or any ``.github/`` change, runs everything.
+* An empty diff runs everything.
+* ``.github/`` changes run the always-on workflow topology/actionlint checks,
+  Python CI-script tests, and explicit CI review gates, but they do not
+  automatically run product JS/docs/Docker lanes. That keeps private-mirror CI
+  edits from inheriting upstream release packaging overhead.
 * ``python`` is a denylist: skipped only when *every* file is provably prose
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
@@ -56,6 +57,7 @@ _PY_SKIP = ("docs/", "website/") + _FRONTEND
 # apply-patch job. The two-job split means a malicious package.json script
 # can't get push access — it runs on an ephemeral runner with zero write perms.
 _CI_REVIEW_FILES = {
+    ".github/actionlint.yaml",
     ".prettierrc",
 }
 _CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
@@ -68,6 +70,17 @@ _SCAN_FILES = {"setup.cfg", "pyproject.toml"}
 _MCP_CATALOG_PATHS = ("optional-mcps/",)
 _MCP_CATALOG_FILES = {"hermes_cli/mcp_catalog.py"}
 
+# A2A plugin validation used to be a second PR-triggered workflow. Keep the
+# classifier explicit so the private-mirror single gate can run that focused
+# slice only when relevant paths change.
+_A2A_PATHS = ("plugins/platforms/a2a/",)
+_A2A_FILES = {
+    "tests/plugins/test_a2a_plugin.py",
+    "tests/plugins/test_a2a_phase23.py",
+    "website/docs/user-guide/messaging/a2a.md",
+    ".github/workflows/a2a-plugin.yml",
+}
+
 def _is_docs(p: str) -> bool:
     if p.startswith(("skills/", "optional-skills/")):
         return False
@@ -78,24 +91,16 @@ def _py_irrelevant(p: str) -> bool:
     return _is_docs(p) or p in _ROOT_NPM or p.startswith(_PY_SKIP) or p.startswith(_DOCKER_META)
 
 
-def _py_test_only(p: str) -> bool:
-    """Is ``p`` inside the test suite (never shipped / imported by the product)?
-
-    Product jobs (Desktop E2E's ``hermes serve`` backend, the Docker image)
-    run installed code — nothing under ``tests/`` is packaged or importable
-    there. scripts/run_tests.sh and run_tests_parallel.py are deliberately
-    NOT test-only: they are runner infrastructure, and a bad edit there can
-    mask real failures, so they stay conservative (python_prod=true).
-    """
-    return p.startswith("tests/")
-
-
 def _is_scan(p: str) -> bool:
     return p.endswith(_SCAN_EXTS) or p in _SCAN_FILES
 
 
 def _is_mcp_catalog(p: str) -> bool:
     return p.startswith(_MCP_CATALOG_PATHS) or p in _MCP_CATALOG_FILES
+
+
+def _is_a2a(p: str) -> bool:
+    return p.startswith(_A2A_PATHS) or p in _A2A_FILES
 
 
 def _is_ci_review(p: str) -> bool:
@@ -116,7 +121,6 @@ def classify(files: list[str]) -> dict[str, bool]:
     files = [f.strip() for f in files if f.strip()]
     ret = {
         "python": any(not _py_irrelevant(f) for f in files),
-        "python_prod": any(not _py_irrelevant(f) and not _py_test_only(f) for f in files),
         "docker_meta":  any(f.startswith(_DOCKER_META) for f in files),
         "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM for f in files),
         "site": any(f.startswith(_SITE) for f in files),
@@ -124,17 +128,18 @@ def classify(files: list[str]) -> dict[str, bool]:
         "deps": any(f == "pyproject.toml" for f in files),
         "npm_lock": any(f.split("/")[-1] == "package-lock.json" for f in files),
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),
+        "a2a": any(_is_a2a(f) for f in files),
         "ci_review": any(_is_ci_review(f) for f in files),
     }
-    if not files or any(f.startswith(".github/") for f in files):
+    if not files:
         ret["python"] = True
-        ret["python_prod"] = True
         ret["docker_meta"] = True
         ret["frontend"] = True
         ret["site"] = True
         ret["scan"] = True
         ret["deps"] = True
         ret["npm_lock"] = True
+        ret["a2a"] = True
         ret["ci_review"] = True
 
         # explicitly skip mcp catalog here. it's not needed unless those files are modified.
