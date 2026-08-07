@@ -202,12 +202,19 @@ jobs:
 
       - name: Run JS/TS workspace checks
         if: steps.classify.outputs.frontend == 'true' || steps.classify.outputs.npm_lock == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq make g++ python3
           npm ci
-          npm run --ws check
+          python scripts/ci/run_js_workspace_checks.py \
+            --base "$BASE_SHA" \
+            --head "$HEAD_SHA" \
+            --event-name "$EVENT_NAME"
 
       - name: Run docs site checks
         if: steps.classify.outputs.site == 'true'
