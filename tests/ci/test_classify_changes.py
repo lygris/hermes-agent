@@ -30,11 +30,12 @@ DEFAULT = {
     "deps": True,
     "npm_lock": True,
     "mcp_catalog": False,
+    "a2a": True,
     "ci_review": True,
 }
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, a2a=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
     return {
         "python": python,
         "frontend": frontend,
@@ -44,6 +45,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm
         "deps": deps,
         "npm_lock": npm_lock,
         "mcp_catalog": mcp_catalog,
+        "a2a": a2a,
         "ci_review": ci_review,
     }
 
@@ -77,6 +79,14 @@ CASES = {
     "mcp_catalog.py → mcp_catalog": (
         ["hermes_cli/mcp_catalog.py"],
         _lanes(python=True, scan=True, mcp_catalog=True),
+    ),
+    "a2a plugin source → a2a validation": (
+        ["plugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a docs → site + a2a validation": (
+        ["website/docs/user-guide/messaging/a2a.md"],
+        _lanes(site=True, a2a=True),
     ),
     # CI-sensitive files require explicit review label.
     "eslint config → ci_review": (

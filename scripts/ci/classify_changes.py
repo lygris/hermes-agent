@@ -16,6 +16,7 @@ Lanes:
 * ``deps``        — pyproject.toml dependency bounds check.
 * ``npm_lock``    — semantic package-lock.json diff PR comment.
 * ``mcp_catalog`` — bundled MCP catalog / installer review.
+* ``a2a``         — focused A2A plugin validation folded into the mirror gate.
 
 Docker is not a lane — it builds on push-to-main and release only,
 never per-PR.
@@ -64,6 +65,17 @@ _SCAN_FILES = {"setup.cfg", "pyproject.toml"}
 _MCP_CATALOG_PATHS = ("optional-mcps/",)
 _MCP_CATALOG_FILES = {"hermes_cli/mcp_catalog.py"}
 
+# A2A plugin validation used to be a second PR-triggered workflow. Keep the
+# classifier explicit so the private-mirror single gate can run that focused
+# slice only when relevant paths change.
+_A2A_PATHS = ("plugins/platforms/a2a/",)
+_A2A_FILES = {
+    "tests/plugins/test_a2a_plugin.py",
+    "tests/plugins/test_a2a_phase23.py",
+    "website/docs/user-guide/messaging/a2a.md",
+    ".github/workflows/a2a-plugin.yml",
+}
+
 def _is_docs(p: str) -> bool:
     if p.startswith(("skills/", "optional-skills/")):
         return False
@@ -80,6 +92,10 @@ def _is_scan(p: str) -> bool:
 
 def _is_mcp_catalog(p: str) -> bool:
     return p.startswith(_MCP_CATALOG_PATHS) or p in _MCP_CATALOG_FILES
+
+
+def _is_a2a(p: str) -> bool:
+    return p.startswith(_A2A_PATHS) or p in _A2A_FILES
 
 
 def _is_ci_review(p: str) -> bool:
@@ -107,6 +123,7 @@ def classify(files: list[str]) -> dict[str, bool]:
         "deps": any(f == "pyproject.toml" for f in files),
         "npm_lock": any(f.split("/")[-1] == "package-lock.json" for f in files),
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),
+        "a2a": any(_is_a2a(f) for f in files),
         "ci_review": any(_is_ci_review(f) for f in files),
     }
     if not files or any(f.startswith(".github/") for f in files):
@@ -117,6 +134,7 @@ def classify(files: list[str]) -> dict[str, bool]:
         ret["scan"] = True
         ret["deps"] = True
         ret["npm_lock"] = True
+        ret["a2a"] = True
         ret["ci_review"] = True
 
         # explicitly skip mcp catalog here. it's not needed unless those files are modified.

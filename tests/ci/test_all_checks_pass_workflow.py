@@ -1,81 +1,98 @@
-"""Regression tests for the required-check aggregate in ``ci.yml``."""
+"""Regression tests for the private-mirror required PR check topology."""
 
 from __future__ import annotations
 
-import json
-import os
-import re
-import subprocess
-import textwrap
+import importlib.util
 from pathlib import Path
 
-import pytest
+_TOPOLOGY = Path(__file__).resolve().parents[2] / "scripts" / "ci" / "check_pr_workflow_topology.py"
+_spec = importlib.util.spec_from_file_location("check_pr_workflow_topology", _TOPOLOGY)
+if _spec is None or _spec.loader is None:
+    raise ImportError("Failed to load check_pr_workflow_topology.py")
+_mod = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_mod)
 
 
-ROOT = Path(__file__).resolve().parents[2]
-WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
+def _write_workflow(root: Path, name: str, content: str) -> None:
+    path = root / ".github" / "workflows" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
 
 
-def _evaluate_script() -> str:
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    match = re.search(
-        r"      - name: Evaluate job results\n"
-        r".*?        run: \|\n(?P<script>.*?)\n\n  # ─",
-        workflow,
-        flags=re.DOTALL,
+def test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path: Path) -> None:
+    _write_workflow(
+        tmp_path,
+        "ci.yml",
+        """
+name: CI
+on:
+  pull_request:
+jobs:
+  all-checks-pass:
+    name: All required checks pass
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
     )
-    assert match is not None, "required-check evaluator is missing"
-    return textwrap.dedent(match.group("script"))
-
-
-def _all_checks_needs() -> list[str]:
-    workflow = WORKFLOW.read_text(encoding="utf-8")
-    match = re.search(
-        r"  all-checks-pass:\n"
-        r".*?    needs:\n(?P<needs>.*?)\n    if: always\(\)",
-        workflow,
-        flags=re.DOTALL,
-    )
-    assert match is not None, "all-checks-pass needs block is missing"
-    return [
-        line.strip()[2:].strip()
-        for line in match.group("needs").splitlines()
-        if line.strip().startswith("- ")
-    ]
-
-
-def _run_evaluator(tmp_path: Path, result: str) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    env["NEEDS"] = json.dumps({"tests": {"result": result}})
-    env["GITHUB_OUTPUT"] = str(tmp_path / "github-output")
-    return subprocess.run(
-        ["bash", "-euo", "pipefail", "-c", _evaluate_script()],
-        cwd=ROOT,
-        env=env,
-        text=True,
-        capture_output=True,
-        check=False,
+    _write_workflow(
+        tmp_path,
+        "a2a-plugin.yml",
+        """
+name: A2A
+on:
+  push:
+    branches: [main]
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
     )
 
-
-@pytest.mark.parametrize("result", ["success", "skipped"])
-def test_required_check_aggregate_accepts_only_safe_results(
-    tmp_path: Path, result: str
-) -> None:
-    completed = _run_evaluator(tmp_path, result)
-    assert completed.returncode == 0, completed.stderr
+    assert _mod.check(tmp_path) == []
 
 
-@pytest.mark.parametrize(
-    "result", ["failure", "cancelled", "timed_out", "action_required"]
-)
-def test_required_check_aggregate_rejects_non_success_terminal_results(
-    tmp_path: Path, result: str
-) -> None:
-    completed = _run_evaluator(tmp_path, result)
-    assert completed.returncode != 0
-    assert f"tests={result}" in completed.stdout
+def test_private_mirror_topology_rejects_second_pr_workflow(tmp_path: Path) -> None:
+    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    _write_workflow(
+        tmp_path,
+        "extra.yml",
+        """
+name: Extra
+on:
+  pull_request:
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo duplicate
+""",
+    )
+
+    errors = _mod.check(tmp_path)
+
+    assert any("expected exactly one pull_request workflow" in error for error in errors)
 
 
-def test_required_check_aggregate_depends_on_docker_image_proof() -> None:
-    assert "docker" in _all_checks_needs()
+def test_private_mirror_topology_rejects_required_job_rename(tmp_path: Path) -> None:
+    _write_workflow(
+        tmp_path,
+        "ci.yml",
+        """
+name: CI
+on:
+  pull_request:
+jobs:
+  all-checks-pass:
+    name: Renamed gate
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo ok
+""",
+    )
+
+    errors = _mod.check(tmp_path)
+
+    assert any("required job name must be 'All required checks pass'" in error for error in errors)
