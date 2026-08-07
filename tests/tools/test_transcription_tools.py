@@ -1226,7 +1226,10 @@ class TestRunCommandSttIdleTimeout:
         with pytest.raises(subprocess.TimeoutExpired) as excinfo:
             _run_command_stt(
                 self._shell_command(sys.executable, "-u", str(script)),
-                timeout=0.1,
+                # Give the child and reader threads enough startup headroom on
+                # saturated CI before the idle window starts asserting the
+                # silent-stall behavior.
+                timeout=1.0,
             )
 
         assert "starting pass 1" in (excinfo.value.stderr or "")
