@@ -55,6 +55,7 @@ def _make_wal_db(path: Path) -> None:
     """Create a WAL-mode DB with committed-but-uncheckpointed frames."""
     conn = sqlite3.connect(str(path))
     conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA wal_autocheckpoint=0")
     conn.execute("CREATE TABLE t (x)")
     conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     # Keep a READ-ONLY second connection open so neither close can
@@ -65,11 +66,18 @@ def _make_wal_db(path: Path) -> None:
     holder.execute("SELECT 1").fetchone()
     conn.execute("INSERT INTO t VALUES (42)")
     conn.commit()
+    wal = path.with_name(path.name + "-wal")
+    wal_bytes = wal.read_bytes() if wal.is_file() else b""
     conn.close()
     holder.close()
-    assert path.with_name(path.name + "-wal").is_file(), (
-        "fixture precondition: -wal sidecar must survive with pending frames"
-    )
+    if not wal.is_file() and wal_bytes:
+        # SQLite versions differ on whether the final close checkpoints and
+        # removes the WAL even with the read-only holder pattern above. The
+        # preflight tests exercise permission handling for existing sidecars,
+        # not SQLite recovery itself, so restore the captured sidecar bytes when
+        # this runtime eagerly checkpoints on close.
+        wal.write_bytes(wal_bytes)
+    assert wal.is_file(), "fixture precondition: -wal sidecar must exist"
 
 
 class TestRepairScope:
