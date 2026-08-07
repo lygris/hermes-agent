@@ -340,6 +340,33 @@ export async function launchDesktop(
   // during a test is collected and surfaced in afterEach.
   installErrorBannerGuard(page)
 
+  // Self-hosted Linux/Electron occasionally paints the packaged index.html but
+  // never evaluates the module graph: the page title is present and the body is
+  // attached, yet #root stays empty forever.  That poisons the whole E2E worker
+  // because boot/chat/resume specs all share this launch.  Treat it like a
+  // transient renderer-load miss and reload once before returning the fixture.
+  const rendererMounted = await page
+    .waitForFunction(
+      () => {
+        const root = document.getElementById('root')
+        return Boolean(root?.childElementCount)
+      },
+      undefined,
+      { timeout: 15_000 },
+    )
+    .then(() => true, () => false)
+  if (!rendererMounted) {
+    await page.reload()
+    await page.waitForFunction(
+      () => {
+        const root = document.getElementById('root')
+        return Boolean(root?.childElementCount)
+      },
+      undefined,
+      { timeout: 30_000 },
+    )
+  }
+
   return { app, page }
 }
 
