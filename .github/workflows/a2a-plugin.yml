@@ -1,13 +1,6 @@
 name: Hermes A2A plugin validation
 
 on:
-  pull_request:
-    paths:
-      - "plugins/platforms/a2a/**"
-      - "tests/plugins/test_a2a_plugin.py"
-      - "tests/plugins/test_a2a_phase23.py"
-      - "website/docs/user-guide/messaging/a2a.md"
-      - ".github/workflows/a2a-plugin.yml"
   push:
     branches: [main]
     paths:
@@ -22,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: a2a-plugin-${{ github.event.pull_request.number || github.ref }}
+  group: a2a-plugin-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -35,14 +28,12 @@ jobs:
       - name: Checkout exact workflow head
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
       - name: Verify checked-out SHA
         run: |
           set -euo pipefail
-          expected="${{ github.event.pull_request.head.sha || github.sha }}"
+          expected="${{ github.sha }}"
           actual="$(git rev-parse HEAD)"
           echo "expected=${expected}"
           echo "actual=${actual}"
