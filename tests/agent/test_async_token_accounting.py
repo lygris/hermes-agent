@@ -20,6 +20,17 @@ import pytest
 from hermes_state import SessionDB
 
 
+def _assert_flushed(db, timeout=60):
+    """Drain async accounting in saturated CI without weakening the contract.
+
+    These tests validate ordering and durability, not the wall-clock speed of a
+    heavily contended self-hosted runner.  The production default stays short;
+    the test helper only gives the background writer enough room when the full
+    suite runs many subprocesses in parallel.
+    """
+    assert db.flush_token_counts(timeout=timeout)
+
+
 @pytest.fixture()
 def db(tmp_path):
     db_path = tmp_path / "test_state.db"
@@ -79,7 +90,7 @@ class TestOrdering:
                 sid = "s-a" if i % 2 else "s-b"
                 db.queue_token_counts(sid, input_tokens=i, api_call_count=1)
                 expected.append((sid, i))
-            assert db.flush_token_counts()
+            _assert_flushed(db)
         finally:
             db.update_token_counts = original
 
@@ -100,7 +111,7 @@ class TestOrdering:
             api_call_count=3, absolute=True,
         )
         db.queue_token_counts("s-abs", input_tokens=7, api_call_count=1)
-        assert db.flush_token_counts()
+        _assert_flushed(db)
 
         totals = _totals(db, "s-abs")
         assert totals["input_tokens"] == 507
@@ -149,7 +160,7 @@ class TestCoalescing:
                     billing_provider="p1", api_call_count=1,
                 )
             release_first_apply.set()
-            assert db.flush_token_counts()
+            _assert_flushed(db)
         finally:
             db.update_token_counts = original
 
@@ -270,7 +281,7 @@ class TestReaderFlush:
             gate.set()
             t_a.join(timeout=10)
             assert results.get("a") is True
-            assert db.flush_token_counts()
+            _assert_flushed(db)
         finally:
             db.update_token_counts = original
 
@@ -415,7 +426,7 @@ class TestWriterFailure:
             with caplog.at_level("WARNING", logger="hermes_state"):
                 db.queue_token_counts("s-co", input_tokens=3, api_call_count=1)
                 db.queue_token_counts("s-co", input_tokens=4, api_call_count=1)
-                assert db.flush_token_counts()
+                _assert_flushed(db)
             assert any(
                 "coalesce failed" in rec.getMessage() for rec in caplog.records
             )
@@ -458,7 +469,7 @@ class TestWriterFailure:
             assert db.flush_token_counts(timeout=0.3) is False
             gate.set()
             t.join(timeout=10)
-            assert db.flush_token_counts()
+            _assert_flushed(db)
         finally:
             db.update_token_counts = original
 
