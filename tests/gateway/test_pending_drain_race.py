@@ -198,8 +198,11 @@ async def test_no_pending_cleans_up_normally():
 
     await adapter.handle_message(_make_event(text="solo"))
 
-    # Wait for background task to finish.
-    for _ in range(50):
+    # Wait for the background task to finish.  Under the full CI shard this
+    # file runs alongside dozens of process-heavy test files, so the daemon
+    # task may not get scheduled within the old 0.5s budget even though the
+    # cleanup path is correct.
+    for _ in range(1000):
         if sk not in adapter._active_sessions:
             break
         await asyncio.sleep(0.01)

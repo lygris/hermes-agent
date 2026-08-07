@@ -131,7 +131,10 @@ def register(ctx) -> None:
                 "would to a peer's request. If you cannot complete an A2A task "
                 "without more information from the peer, start your reply with "
                 "[INPUT_REQUIRED] followed by your question — the peer will be "
-                "told the task needs input and can answer in the same context."
+                "told the task needs input and can answer in the same context. "
+                "If the peer must authenticate or grant access before you can "
+                "continue, start with [AUTH_REQUIRED] followed by the access "
+                "request."
             ),
         )
     except Exception:

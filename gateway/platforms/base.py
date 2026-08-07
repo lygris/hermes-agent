@@ -6486,7 +6486,11 @@ class BasePlatformAdapter(ABC):
                 # the Level-1 guard and spawn a second handler for the
                 # same session.
                 current_task = asyncio.current_task()
-                if current_task is not None and self._session_tasks.get(session_key) is current_task:
+                owner_task = self._session_tasks.get(session_key)
+                if (
+                    current_task is not None
+                    and (owner_task is current_task or owner_task is None)
+                ):
                     self._cleanup_finished_session_task(session_key, interrupt_event)
     
     def _cleanup_finished_session_task(

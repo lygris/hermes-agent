@@ -64,6 +64,11 @@ _ORPHAN_TIMEOUT = 300  # seconds before a pending task is considered orphaned
 _WATCHDOG_INTERVAL = 60  # seconds between orphaned task watchdog runs
 _MAX_BODY = 1_048_576  # 1MB max request body — prevents DoS via memory exhaustion
 _SSE_KEEPALIVE = 5  # seconds between SSE keepalive comments
+_SERVED_AGENTS_FILE_MAX_BYTES = 64 * 1024
+
+
+class A2AServedAgentsFileError(RuntimeError):
+    """A configured served-agent file is invalid or unreadable."""
 
 
 def _reply_timeout() -> float:
@@ -104,13 +109,49 @@ def _join_url(base: str, prefix: str) -> str:
 def _active_profile_name() -> str:
     try:
         from hermes_cli.profiles import get_active_profile_name
-        return get_active_profile_name() or "default"
+        return _normalize_profile_id(get_active_profile_name() or "default")
     except Exception:
-        return os.getenv("HERMES_PROFILE", "default") or "default"
+        try:
+            return _normalize_profile_id(os.getenv("HERMES_PROFILE", "default") or "default")
+        except Exception:
+            logger.warning("A2A: invalid active profile name; falling back to default", exc_info=True)
+            return "default"
+
+
+def _normalize_profile_id(profile: Any) -> str:
+    """Normalize and validate a profile identifier before path resolution.
+
+    Reuses the canonical Hermes profile-name rules so A2A served-agent config
+    cannot smuggle path separators, traversal, or mixed-case aliases into
+    profile homes.  The built-in ``default`` alias is the only profile that may
+    resolve outside the named-profiles root.
+    """
+    from hermes_cli.profiles import (
+        _get_profiles_root,
+        get_profile_dir,
+        normalize_profile_name,
+        validate_profile_name,
+    )
+
+    if not isinstance(profile, str):
+        raise ValueError("profile must be a string")
+    canon = normalize_profile_name(profile)
+    validate_profile_name(canon)
+    if canon != "default":
+        profiles_root = _get_profiles_root().resolve()
+        profile_home = get_profile_dir(canon).resolve(strict=False)
+        try:
+            profile_home.relative_to(profiles_root)
+        except ValueError as exc:
+            raise ValueError(
+                f"profile {canon!r} resolves outside profiles root"
+            ) from exc
+    return canon
 
 
 def _profile_home(profile: str) -> Optional[str]:
     try:
+        profile = _normalize_profile_id(profile)
         from hermes_cli.profiles import get_profile_dir
         return str(get_profile_dir(profile))
     except Exception:
@@ -120,7 +161,8 @@ def _profile_home(profile: str) -> Optional[str]:
                 return str(get_hermes_home())
             except Exception:
                 return None
-        return os.path.expanduser(f"~/.hermes/profiles/{profile}")
+        logger.warning("A2A: refusing unsafe profile home for %r", profile, exc_info=True)
+        return None
 
 def _safe_context_slug(value: str, max_len: int = 96) -> str:
     """Sanitize attacker-provided context ids before using in session titles."""
@@ -309,28 +351,28 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
             adapter._rpc_message_stream(self, req_id, params, identity, agent=agent)
             return
         if operation == "get":
-            self._json(200, adapter._rpc_tasks_get(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_tasks_get(req_id, params, peer=identity, agent=agent))
             return
         if operation == "list":
-            self._json(200, adapter._rpc_tasks_list(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_tasks_list(req_id, params, peer=identity, agent=agent))
             return
         if operation == "cancel":
-            self._json(200, adapter._rpc_tasks_cancel(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_tasks_cancel(req_id, params, peer=identity, agent=agent))
             return
         if operation == "subscribe":
-            adapter._rpc_tasks_subscribe(self, req_id, params, agent=agent)
+            adapter._rpc_tasks_subscribe(self, req_id, params, peer=identity, agent=agent)
             return
         if operation == "push_create":
-            self._json(200, adapter._rpc_push_config_create(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_push_config_create(req_id, params, peer=identity, agent=agent))
             return
         if operation == "push_get":
-            self._json(200, adapter._rpc_push_config_get(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_push_config_get(req_id, params, peer=identity, agent=agent))
             return
         if operation == "push_list":
-            self._json(200, adapter._rpc_push_config_list(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_push_config_list(req_id, params, peer=identity, agent=agent))
             return
         if operation == "push_delete":
-            self._json(200, adapter._rpc_push_config_delete(req_id, params, agent=agent))
+            self._json(200, adapter._rpc_push_config_delete(req_id, params, peer=identity, agent=agent))
             return
 
 
@@ -487,24 +529,56 @@ class A2AAdapter(BasePlatformAdapter):
         except Exception:
             return {}
 
-    def _load_served_agents(self, extra: dict) -> dict[str, dict]:
-        """Load served-agent routing config.
+    def _load_served_agents_file(self) -> Any:
+        """Load A2A_SERVED_AGENTS_FILE as bounded UTF-8 JSON.
 
-        Preferred config location is ``platforms.a2a.extra.agents``. A top-level
-        ``a2a_served_agents`` fallback is accepted for scripts/tests. Root/default
-        always maps to the live gateway session for backward compatibility.
+        This is source-owned deployment config, not a secret. It intentionally
+        accepts the same dict/list shape as ``a2a_served_agents`` while refusing
+        malformed or unsafe files so routing fails closed to the root agent.
         """
-        raw = extra.get("agents") or extra.get("served_agents")
-        if raw is None:
-            cfg = self._load_global_a2a_config()
-            raw = cfg.get("a2a_served_agents") or (cfg.get("a2a") or {}).get("served_agents")
+        raw_path = os.getenv("A2A_SERVED_AGENTS_FILE", "").strip()
+        if not raw_path:
+            return None
+        path = os.path.abspath(os.path.expanduser(raw_path))
+        try:
+            stat = os.stat(path)
+        except OSError as exc:
+            raise A2AServedAgentsFileError(f"A2A_SERVED_AGENTS_FILE is not readable: {path}") from exc
+        if not os.path.isfile(path):
+            raise A2AServedAgentsFileError(f"A2A_SERVED_AGENTS_FILE must point to a regular file: {path}")
+        if stat.st_size > _SERVED_AGENTS_FILE_MAX_BYTES:
+            raise A2AServedAgentsFileError(
+                f"A2A_SERVED_AGENTS_FILE exceeds {_SERVED_AGENTS_FILE_MAX_BYTES} byte limit: {path}"
+            )
+        try:
+            with open(path, "rb") as fh:
+                raw = fh.read(_SERVED_AGENTS_FILE_MAX_BYTES + 1)
+        except OSError as exc:
+            raise A2AServedAgentsFileError(f"A2A_SERVED_AGENTS_FILE is not readable: {path}") from exc
+        if len(raw) > _SERVED_AGENTS_FILE_MAX_BYTES:
+            raise A2AServedAgentsFileError(
+                f"A2A_SERVED_AGENTS_FILE exceeds {_SERVED_AGENTS_FILE_MAX_BYTES} byte limit: {path}"
+            )
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise A2AServedAgentsFileError(f"A2A_SERVED_AGENTS_FILE must be UTF-8 JSON: {path}") from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise A2AServedAgentsFileError(f"A2A_SERVED_AGENTS_FILE must contain valid JSON: {path}") from exc
+        if not isinstance(data, (dict, list)):
+            raise A2AServedAgentsFileError(
+                f"A2A_SERVED_AGENTS_FILE must contain a dict or list of served agents: {path}"
+            )
+        return data
 
-        agents: dict[str, dict] = {}
+    def _default_served_agent(self) -> dict:
         default_desc = os.getenv(
             "A2A_AGENT_DESCRIPTION",
             "Hermes Agent — a general-purpose agent reachable over A2A.",
         )
-        agents[""] = {
+        return {
             "slug": "",
             "path": "",
             "tenant": "",
@@ -515,25 +589,64 @@ class A2AAdapter(BasePlatformAdapter):
             "advertised_toolsets": self._advertised_toolsets,
         }
 
+    def _build_served_agents(
+        self,
+        raw: Any,
+        *,
+        fail_closed_on_invalid: bool = False,
+    ) -> dict[str, dict]:
+        agents: dict[str, dict] = {"": self._default_served_agent()}
+
         reserved = {"health", "metrics", ".well-known"}
         tenants: dict[str, str] = {}
-        items = raw.items() if isinstance(raw, dict) else enumerate(raw or []) if isinstance(raw, list) else []
+        if raw is None:
+            return agents
+        if not isinstance(raw, (dict, list)):
+            logger.warning("A2A: served agents config must be a dict or list; ignoring configured routes")
+            return agents
+        items = raw.items() if isinstance(raw, dict) else enumerate(raw)
+        invalid_from_file = False
         for key, val in items:
             if not isinstance(val, dict):
+                if fail_closed_on_invalid:
+                    invalid_from_file = True
+                    logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r is not an object", key)
                 continue
             slug = _clean_slug(str(val.get("slug") or val.get("id") or key))
             if not slug:
+                if fail_closed_on_invalid:
+                    invalid_from_file = True
+                    logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has empty slug", key)
                 continue
             path_segment = _clean_slug(str(val.get("path") or slug))
             if not path_segment or path_segment in reserved:
                 logger.warning("A2A: ignoring served agent %r with reserved/invalid path %r", slug, path_segment)
+                if fail_closed_on_invalid:
+                    invalid_from_file = True
                 continue
-            profile = str(val.get("profile") or slug).strip()
+            profile_raw = val.get("profile") if "profile" in val else slug
+            if fail_closed_on_invalid and not isinstance(profile_raw, str):
+                invalid_from_file = True
+                logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has malformed profile", slug)
+                continue
+            try:
+                profile = _normalize_profile_id(str(profile_raw))
+            except ValueError as exc:
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with invalid profile: %s", slug, exc)
+                continue
             path = "/" + path_segment
             toolsets = val.get("advertised_toolsets") or val.get("toolsets") or val.get("capabilities") or []
             if isinstance(toolsets, str):
                 toolsets = [t.strip() for t in toolsets.split(",") if t.strip()]
-            local = bool(val.get("local")) or profile in ("", "default", self._active_profile)
+            if fail_closed_on_invalid and (
+                not isinstance(toolsets, list)
+                or any(not isinstance(t, str) or not t.strip() for t in toolsets)
+            ):
+                invalid_from_file = True
+                logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has malformed capabilities", slug)
+                continue
+            local = bool(val.get("local")) or profile in ("default", self._active_profile)
             tenant = str(val.get("tenant") or slug).strip()
             if tenant:
                 if tenant in tenants:
@@ -541,20 +654,81 @@ class A2AAdapter(BasePlatformAdapter):
                         "A2A: ignoring served agent %r with duplicate tenant %r already used by %r",
                         slug, tenant, tenants[tenant],
                     )
+                    if fail_closed_on_invalid:
+                        invalid_from_file = True
                     continue
                 tenants[tenant] = slug
-            agents[slug] = {
-                "slug": slug,
-                "path": path,
-                "tenant": tenant,
-                "profile": profile or slug,
-                "local": local,
-                "name": str(val.get("name") or f"Hermes {slug}"),
-                "description": str(val.get("description") or f"Hermes profile '{profile or slug}' exposed over A2A."),
-                "advertised_toolsets": list(toolsets or []),
-                "timeout": int(val.get("timeout") or _reply_timeout()),
-            }
+            try:
+                timeout = int(val.get("timeout") or _reply_timeout())
+                if fail_closed_on_invalid and timeout < 1:
+                    raise ValueError("timeout must be >= 1")
+                agents[slug] = {
+                    "slug": slug,
+                    "path": path,
+                    "tenant": tenant,
+                    "profile": profile or slug,
+                    "local": local,
+                    "name": str(val.get("name") or f"Hermes {slug}"),
+                    "description": str(
+                        val.get("description")
+                        or f"Hermes profile '{profile or slug}' exposed over A2A."
+                    ),
+                    "advertised_toolsets": list(toolsets or []),
+                    "timeout": timeout,
+                }
+            except (TypeError, ValueError) as exc:
+                if fail_closed_on_invalid:
+                    invalid_from_file = True
+                    logger.warning(
+                        "A2A: invalid A2A_SERVED_AGENTS_FILE entry %r: %s",
+                        slug,
+                        exc,
+                    )
+                else:
+                    logger.warning("A2A: ignoring invalid served agent %r: %s", slug, exc)
+        if fail_closed_on_invalid and invalid_from_file:
+            logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entries; failing closed to the root/default agent only")
+            return {"": self._default_served_agent()}
         return agents
+
+    def _load_served_agents(self, extra: dict) -> dict[str, dict]:
+        """Load served-agent routing config.
+
+        Preferred config location is ``platforms.a2a.extra.agents``. A top-level
+        ``a2a_served_agents`` fallback is accepted for scripts/tests. If neither
+        is configured, ``A2A_SERVED_AGENTS_FILE`` may point at a source-owned JSON
+        file with the same dict/list shape. Root/default always maps to the live
+        gateway session for backward compatibility.
+        """
+        raw_configured = False
+        if "agents" in extra:
+            raw = extra.get("agents")
+            raw_configured = True
+        elif "served_agents" in extra:
+            raw = extra.get("served_agents")
+            raw_configured = True
+        else:
+            raw = None
+        from_file = False
+        if not raw_configured:
+            cfg = self._load_global_a2a_config()
+            if "a2a_served_agents" in cfg:
+                raw = cfg.get("a2a_served_agents")
+                raw_configured = True
+            else:
+                a2a_cfg = cfg.get("a2a") or {}
+                if isinstance(a2a_cfg, dict) and "served_agents" in a2a_cfg:
+                    raw = a2a_cfg.get("served_agents")
+                    raw_configured = True
+        if not raw_configured and os.getenv("A2A_SERVED_AGENTS_FILE", "").strip():
+            from_file = True
+            try:
+                raw = self._load_served_agents_file()
+            except A2AServedAgentsFileError as exc:
+                logger.warning("A2A: %s; failing closed to the root/default agent only", exc)
+                return {"": self._default_served_agent()}
+
+        return self._build_served_agents(raw, fail_closed_on_invalid=from_file)
 
     def _served_agent_summary(self, public_url: Optional[str] = None) -> list[dict]:
         base = (public_url or "").strip() or f"http://{self.host}:{self.port}/"
@@ -681,6 +855,9 @@ class A2AAdapter(BasePlatformAdapter):
 
     def _scope_for_agent(self, agent: Optional[dict]) -> tuple[str, str]:
         agent = agent or self._agents[""]
+        if not str(agent.get("slug") or "") and not str(agent.get("tenant") or ""):
+            sentinel = protocol.ROOT_SCOPE_SENTINEL
+            return sentinel, sentinel
         return str(agent.get("slug") or ""), str(agent.get("tenant") or "")
 
     def _forward_lock(self, key: tuple[str, str, str]) -> threading.Lock:
@@ -690,6 +867,108 @@ class A2AAdapter(BasePlatformAdapter):
                 lock = threading.Lock()
                 self._profile_session_locks[key] = lock
             return lock
+
+    @staticmethod
+    def _return_immediately(params: dict) -> bool:
+        cfg = (params.get("configuration") or {}) if isinstance(params, dict) else {}
+        if not isinstance(cfg, dict):
+            return False
+        return cfg.get("returnImmediately") is True
+
+    @staticmethod
+    def _configuration_error(params: dict) -> Optional[dict]:
+        cfg = params.get("configuration") if isinstance(params, dict) else None
+        if cfg is None:
+            return None
+        if not isinstance(cfg, dict):
+            return A2AAdapter._task_error(
+                protocol.ERR_INVALID_PARAMS,
+                "params.configuration must be an object",
+            )
+        return None
+
+    @staticmethod
+    def _normalize_terminal_reply(state: str, reply: str) -> tuple[str, str]:
+        """Redact outbound text and map leading terminal markers to A2A states."""
+        reply = security.redact_outbound(reply or "")
+        if state == protocol.STATE_COMPLETED:
+            stripped = reply.lstrip()
+            upper = stripped.upper()
+            for marker, marker_state in (
+                (protocol.INPUT_REQUIRED_MARKER, protocol.STATE_INPUT_REQUIRED),
+                (protocol.AUTH_REQUIRED_MARKER, protocol.STATE_AUTH_REQUIRED),
+            ):
+                if upper.startswith(marker):
+                    return marker_state, stripped[len(marker):].strip()
+        return state, reply
+
+    @staticmethod
+    def _task_error(code: int, message: str) -> dict:
+        return {"__a2a_task_error__": {"code": code, "message": message}}
+
+    @staticmethod
+    def _is_task_error(value: Optional[dict]) -> bool:
+        return isinstance(value, dict) and "__a2a_task_error__" in value
+
+    def _record_task_outcome(
+        self,
+        *,
+        task_id: str,
+        context_id: str,
+        peer: str,
+        state: str,
+        reply: str,
+        started: float,
+    ) -> tuple[str, str]:
+        state, reply = self._normalize_terminal_reply(state, reply)
+        completed = self.tasks.complete(task_id, state, reply)
+        if completed is None:
+            # The task may have been canceled while a background profile was
+            # still running. Respect the already-terminal state and do not emit
+            # a conflicting reply, push notification, or metric.
+            rec = self.tasks.get(task_id)
+            return (rec.get("state", state), rec.get("reply", "")) if rec else (state, reply)
+
+        protocol.persist_message(context_id, "agent", reply, task_id)
+        security.audit("outbound", peer, task_id, reply)
+        if state in (
+            protocol.STATE_COMPLETED,
+            protocol.STATE_INPUT_REQUIRED,
+            protocol.STATE_AUTH_REQUIRED,
+        ):
+            protocol.metrics.outbound_total += 1
+            protocol.metrics.tasks_completed += 1
+            protocol.metrics.record_latency(time.time() - started)
+        else:
+            protocol.metrics.tasks_failed += 1
+        self._send_push_notification(task_id, context_id, reply, state)
+        return state, reply
+
+    def _forward_profile_task_background(
+        self,
+        agent: dict,
+        peer: str,
+        context_id: str,
+        task_id: str,
+        framed: str,
+        started: float,
+    ) -> None:
+        try:
+            reply, state = self._forward_to_profile(agent, peer, context_id, framed)
+        except Exception as exc:
+            reply, state = security.redact_outbound(f"Profile dispatch failed: {exc}"), protocol.STATE_FAILED
+        self._record_task_outcome(
+            task_id=task_id,
+            context_id=context_id,
+            peer=peer,
+            state=state,
+            reply=reply,
+            started=started,
+        )
+
+    def _finalize_local_task_background(self, pending: dict) -> None:
+        state, reply = self._await_reply(pending)
+        self._finalize_task(pending, state, reply)
 
     # ── Inbound task handling ─────────────────────────────────────────────
 
@@ -701,9 +980,44 @@ class A2AAdapter(BasePlatformAdapter):
         the future the caller must wait on. Runs on an HTTP worker thread.
         """
         agent = agent or self._agents[""]
+        config_error = self._configuration_error(params)
+        if config_error is not None:
+            return config_error, None
         text = protocol.extract_text(params)
-        context_id = protocol.extract_context_id(params) or protocol.new_context_id()
-        task_id = protocol.new_task_id()
+        requested_task_id = protocol.extract_task_id(params)
+        message_context_id = protocol.extract_context_id(params)
+        scope = self._scope_for_agent(agent)
+        continuing = False
+        existing_rec = None
+
+        if requested_task_id:
+            existing_rec = self.tasks.get(requested_task_id, *scope, peer=peer)
+            if not existing_rec:
+                return self._task_error(
+                    protocol.ERR_TASK_NOT_FOUND,
+                    f"task not found: {requested_task_id}",
+                ), None
+            if existing_rec.get("peer") != peer:
+                return self._task_error(
+                    protocol.ERR_TASK_NOT_FOUND,
+                    f"task not found: {requested_task_id}",
+                ), None
+            if existing_rec["state"] not in protocol.ATTENTION_STATES:
+                return self._task_error(
+                    protocol.ERR_INVALID_PARAMS,
+                    f"task {requested_task_id} is not awaiting input or auth",
+                ), None
+            if message_context_id and message_context_id != existing_rec["context_id"]:
+                return self._task_error(
+                    protocol.ERR_INVALID_PARAMS,
+                    "message.contextId must match the continued task contextId",
+                ), None
+            task_id = existing_rec["task_id"]
+            context_id = existing_rec["context_id"]
+            continuing = True
+        else:
+            context_id = message_context_id or protocol.new_context_id()
+            task_id = protocol.new_task_id()
 
         # Anti-loop ping-pong protection
         turn = self._turns.track(context_id)
@@ -711,7 +1025,7 @@ class A2AAdapter(BasePlatformAdapter):
             protocol.metrics.anti_loop_triggers += 1
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)",
                            context_id, turn, protocol.max_pingpong_turns())
-            rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
+            rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
             self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_REJECTED,
@@ -722,7 +1036,7 @@ class A2AAdapter(BasePlatformAdapter):
             ), None
 
         if not text:
-            rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
+            rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
             self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_REJECTED,
@@ -734,20 +1048,37 @@ class A2AAdapter(BasePlatformAdapter):
         protocol.persist_message(context_id, "user", text, task_id)
         protocol.metrics.inbound_total += 1
 
-        rec = self.tasks.create(task_id, context_id, peer, *self._scope_for_agent(agent))
-        self._register_inline_push(task_id, params, agent=agent)
+        rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
+        self._register_inline_push(task_id, params, peer=peer, agent=agent)
+        if continuing:
+            self.tasks.set_state(task_id, protocol.STATE_WORKING)
 
         if not agent.get("local", True):
+            if self._return_immediately(params):
+                self.tasks.set_state(task_id, protocol.STATE_WORKING)
+                started = time.time()
+                threading.Thread(
+                    target=self._forward_profile_task_background,
+                    args=(agent, peer, context_id, task_id, framed, started),
+                    name=f"a2a-forward-{agent.get('slug') or 'profile'}-{task_id[:8]}",
+                    daemon=True,
+                ).start()
+                return protocol.build_task(
+                    task_id,
+                    context_id,
+                    protocol.STATE_WORKING,
+                    created_at=rec["created_iso"],
+                ), None
+            started = time.time()
             reply, state = self._forward_to_profile(agent, peer, context_id, framed)
-            self.tasks.complete(task_id, state, reply)
-            protocol.persist_message(context_id, "agent", reply, task_id)
-            security.audit("outbound", peer, task_id, reply)
-            if state == protocol.STATE_COMPLETED:
-                protocol.metrics.outbound_total += 1
-                protocol.metrics.tasks_completed += 1
-            else:
-                protocol.metrics.tasks_failed += 1
-            self._send_push_notification(task_id, context_id, reply, state)
+            state, reply = self._record_task_outcome(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=state,
+                reply=reply,
+                started=started,
+            )
             return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
 
         if self._loop is None or self._message_handler is None:
@@ -787,7 +1118,7 @@ class A2AAdapter(BasePlatformAdapter):
             ), None
 
         self.tasks.set_state(task_id, protocol.STATE_WORKING)
-        return None, {
+        pending = {
             "task_id": task_id,
             "context_id": context_id,
             "peer": peer,
@@ -795,6 +1126,20 @@ class A2AAdapter(BasePlatformAdapter):
             "created_iso": rec["created_iso"],
             "started": time.time(),
         }
+        if self._return_immediately(params):
+            threading.Thread(
+                target=self._finalize_local_task_background,
+                args=(pending,),
+                name=f"a2a-local-{task_id[:8]}",
+                daemon=True,
+            ).start()
+            return protocol.build_task(
+                task_id,
+                context_id,
+                protocol.STATE_WORKING,
+                created_at=rec["created_iso"],
+            ), None
+        return None, pending
 
     def _profile_state_db(self, profile: str) -> Optional[str]:
         home = _profile_home(profile)
@@ -901,29 +1246,14 @@ class A2AAdapter(BasePlatformAdapter):
         peer = pending["peer"]
         self._pop_pending(task_id)
 
-        reply = security.redact_outbound(reply or "")
-
-        # The agent flags clarification requests with a leading marker; map
-        # them to the A2A input-required state so the peer knows to answer.
-        if state == protocol.STATE_COMPLETED:
-            stripped = reply.lstrip()
-            if stripped.upper().startswith(protocol.INPUT_REQUIRED_MARKER):
-                state = protocol.STATE_INPUT_REQUIRED
-                reply = stripped[len(protocol.INPUT_REQUIRED_MARKER):].strip()
-
-        protocol.persist_message(context_id, "agent", reply, task_id)
-        security.audit("outbound", peer, task_id, reply)
-
-        if state in (protocol.STATE_COMPLETED, protocol.STATE_INPUT_REQUIRED):
-            protocol.metrics.outbound_total += 1
-            protocol.metrics.tasks_completed += 1
-            protocol.metrics.record_latency(time.time() - pending["started"])
-        else:
-            protocol.metrics.tasks_failed += 1
-
-        self.tasks.complete(task_id, state, reply)
-        self._send_push_notification(task_id, context_id, reply, state)
-        return state, reply
+        return self._record_task_outcome(
+            task_id=task_id,
+            context_id=context_id,
+            peer=peer,
+            state=state,
+            reply=reply,
+            started=pending["started"],
+        )
 
     def _await_reply(self, pending: dict, keepalive=None) -> tuple[str, str]:
         """Block until the task's future resolves (or times out).
@@ -951,6 +1281,9 @@ class A2AAdapter(BasePlatformAdapter):
     def _rpc_message_send(self, req_id: Any, params: dict, peer: str, agent: Optional[dict] = None, v1_response: bool = False) -> dict:
         terminal, pending = self._prepare_task(params, peer, agent=agent)
         if terminal is not None:
+            if self._is_task_error(terminal):
+                err = terminal["__a2a_task_error__"]
+                return protocol.jsonrpc_error(req_id, err["code"], err["message"])
             result = protocol.send_message_response(terminal) if v1_response else terminal
             return protocol.jsonrpc_result(req_id, result)
         state, reply = self._await_reply(pending)
@@ -999,10 +1332,15 @@ class A2AAdapter(BasePlatformAdapter):
         """Handle message/stream as an SSE response of JSON-RPC-wrapped
         StreamResponse events (A2A v1.0 §9.4)."""
         protocol.metrics.streams_started += 1
-        self._sse_headers(handler)
 
         try:
             terminal, pending = self._prepare_task(params, peer, agent=agent)
+            if self._is_task_error(terminal):
+                err = (terminal or {}).get("__a2a_task_error__", {})
+                handler._json(200, protocol.jsonrpc_error(req_id, err["code"], err["message"]))
+                return
+
+            self._sse_headers(handler)
             if terminal is not None:
                 self._emit_terminal(
                     handler, terminal["id"], terminal["contextId"],
@@ -1010,6 +1348,10 @@ class A2AAdapter(BasePlatformAdapter):
                     protocol.extract_text(terminal.get("status", {}).get("message", {}) or {}),
                     req_id=req_id,
                 )
+                return
+
+            if pending is None:
+                handler._json(200, protocol.jsonrpc_error(req_id, protocol.ERR_INVALID_PARAMS, "task was not dispatched"))
                 return
 
             task_id, context_id = pending["task_id"], pending["context_id"]
@@ -1026,10 +1368,10 @@ class A2AAdapter(BasePlatformAdapter):
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("A2A: stream client disconnected")
 
-    def _rpc_tasks_subscribe(self, handler, req_id: Any, params: dict, agent: Optional[dict] = None) -> None:
+    def _rpc_tasks_subscribe(self, handler, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> None:
         """Reconnect to an existing task's stream (v1.0 SubscribeToTask)."""
         task_id = str(params.get("taskId") or params.get("id") or "")
-        rec = self.tasks.get(task_id, *self._scope_for_agent(agent))
+        rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer)
         if not rec:
             handler._json(200, protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}"))
@@ -1037,7 +1379,7 @@ class A2AAdapter(BasePlatformAdapter):
 
         self._sse_headers(handler)
         try:
-            fut = self.tasks.watch(task_id, *self._scope_for_agent(agent))
+            fut = self.tasks.watch(task_id, *self._scope_for_agent(agent), peer=peer)
             if fut is None:
                 self._sse_write(handler, protocol.sse_done())
                 return
@@ -1057,9 +1399,9 @@ class A2AAdapter(BasePlatformAdapter):
 
     # ── Task queries ──────────────────────────────────────────────────────
 
-    def _rpc_tasks_get(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_tasks_get(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         task_id = str(params.get("taskId") or params.get("id") or "")
-        rec = self.tasks.get(task_id, *self._scope_for_agent(agent))
+        rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer)
         if not rec:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
@@ -1070,7 +1412,7 @@ class A2AAdapter(BasePlatformAdapter):
             history_len = None
         return protocol.jsonrpc_result(req_id, protocol.TaskStore.to_task(rec, history_length=history_len))
 
-    def _rpc_tasks_list(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_tasks_list(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         try:
             offset = int(params.get("pageToken") or 0)
         except (ValueError, TypeError):
@@ -1086,6 +1428,7 @@ class A2AAdapter(BasePlatformAdapter):
             offset=max(0, offset),
             agent_slug=self._scope_for_agent(agent)[0],
             tenant=self._scope_for_agent(agent)[1],
+            peer=peer,
             with_total=True,
         )
         include_artifacts = bool(params.get("includeArtifacts", False))
@@ -1101,9 +1444,9 @@ class A2AAdapter(BasePlatformAdapter):
             "totalSize": total,
         })
 
-    def _rpc_tasks_cancel(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_tasks_cancel(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         task_id = str(params.get("taskId") or params.get("id") or "")
-        rec = self.tasks.get(task_id, *self._scope_for_agent(agent))
+        rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer)
         if not rec:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
@@ -1114,21 +1457,21 @@ class A2AAdapter(BasePlatformAdapter):
         self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
         self._turns.reset(rec["context_id"])
         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
-        rec = self.tasks.get(task_id, *self._scope_for_agent(agent)) or rec
+        rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer) or rec
         return protocol.jsonrpc_result(req_id, protocol.TaskStore.to_task(rec))
 
     # ── Push notifications ────────────────────────────────────────────────
 
-    def _register_inline_push(self, task_id: str, params: dict, agent: Optional[dict] = None) -> None:
+    def _register_inline_push(self, task_id: str, params: dict, peer: str = "", agent: Optional[dict] = None) -> None:
         """v1.0: message/send can carry configuration.taskPushNotificationConfig."""
         cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
         if not isinstance(cfg, dict):
             return
         url = cfg.get("url") or (cfg.get("pushNotificationConfig") or {}).get("url") or ""
         if url:
-            self.tasks.set_push_config(task_id, str(url), *self._scope_for_agent(agent))
+            self.tasks.set_push_config(task_id, str(url), *self._scope_for_agent(agent), peer=peer)
 
-    def _rpc_push_config_create(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_push_config_create(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         task_id = str(params.get("taskId") or "")
         cfg = params.get("pushNotificationConfig") or params.get("config") or {}
         url = str((cfg or {}).get("url") or "")
@@ -1136,43 +1479,45 @@ class A2AAdapter(BasePlatformAdapter):
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_INVALID_PARAMS,
                 "taskId and pushNotificationConfig.url required")
-        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent))
+        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent), peer=peer)
         if stored is None:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
         return protocol.jsonrpc_result(req_id, stored)
 
-    def _rpc_push_config_get(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_push_config_get(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         """GetTaskPushNotificationConfig — retrieve a push config by task id."""
         task_id = str(params.get("taskId") or "")
         config_id = str(params.get("id") or params.get("configId") or "")
         if not task_id:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_INVALID_PARAMS, "taskId required")
-        cfg = self.tasks.get_push_config(task_id, config_id, *self._scope_for_agent(agent))
+        cfg = self.tasks.get_push_config(task_id, config_id, *self._scope_for_agent(agent), peer=peer)
         if cfg is None:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND,
                 f"push config not found for task: {task_id}")
         return protocol.jsonrpc_result(req_id, cfg)
 
-    def _rpc_push_config_list(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_push_config_list(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         """ListTaskPushNotificationConfigs — list push configs for a task."""
         task_id = str(params.get("taskId") or "")
         if not task_id:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_INVALID_PARAMS, "taskId required")
-        configs = self.tasks.list_push_configs(task_id, *self._scope_for_agent(agent))
+        configs = self.tasks.list_push_configs(task_id, *self._scope_for_agent(agent), peer=peer)
+        if configs is None:
+            return protocol.jsonrpc_error(req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
         return protocol.jsonrpc_result(req_id, {"configs": configs, "nextPageToken": ""})
 
-    def _rpc_push_config_delete(self, req_id: Any, params: dict, agent: Optional[dict] = None) -> dict:
+    def _rpc_push_config_delete(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         """DeleteTaskPushNotificationConfig — remove a push config."""
         task_id = str(params.get("taskId") or "")
         config_id = str(params.get("id") or params.get("configId") or "")
         if not task_id:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_INVALID_PARAMS, "taskId required")
-        deleted = self.tasks.delete_push_config(task_id, config_id, *self._scope_for_agent(agent))
+        deleted = self.tasks.delete_push_config(task_id, config_id, *self._scope_for_agent(agent), peer=peer)
         if not deleted:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND,
@@ -1199,7 +1544,12 @@ class A2AAdapter(BasePlatformAdapter):
         # Push payload uses the StreamResponse format (same as streaming).
         payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
 
-        signature = security.sign_push_payload(payload)
+        try:
+            signature = security.sign_push_payload(payload)
+        except security.A2ASecretFileError as e:
+            protocol.metrics.push_failed += 1
+            logger.warning("A2A: push notification for task %s not sent — invalid secret file config: %s", task_id, e)
+            return
         headers = {"Content-Type": "application/json"}
         if signature:
             headers["X-A2A-Signature"] = signature

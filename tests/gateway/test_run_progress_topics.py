@@ -1075,8 +1075,11 @@ async def test_base_processing_stops_typing_before_hung_post_delivery_callback(
     adapter._active_sessions[session_key] = asyncio.Event()
     adapter._post_delivery_callbacks[session_key] = _post_delivery_cb
 
+    # CI runs this file inside a saturated 32-worker slice; keep the bound
+    # generous enough for scheduler stalls while still proving the hung
+    # post-delivery callback does not keep the turn alive indefinitely.
     await asyncio.wait_for(
-        adapter._process_message_background(event, session_key), timeout=1.0
+        adapter._process_message_background(event, session_key), timeout=5.0
     )
 
     assert [call["content"] for call in adapter.sent] == ["done"]

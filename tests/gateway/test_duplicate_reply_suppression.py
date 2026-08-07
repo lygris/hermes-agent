@@ -105,13 +105,19 @@ class TestBaseInterruptSuppression:
 
         await adapter._process_message_background(event_a, session_key)
 
-        # The in-band pending-drain now hands off to a fresh task instead
-        # of recursing (#17758).  Wait for that task to finish before
-        # checking the sent list.
-        for _ in range(200):
-            if any(s["content"] == pending_response for s in adapter.sent):
-                break
-            await asyncio.sleep(0.01)
+        # The in-band pending-drain now hands off to a fresh task instead of
+        # recursing (#17758).  Await that exact owner task when present instead
+        # of polling the side effect; saturated CI can starve the newly spawned
+        # task long enough for a short polling loop to race into cleanup and
+        # cancel the very response this test is trying to assert.
+        drain_task = adapter._session_tasks.get(session_key)
+        if drain_task is not None:
+            await asyncio.wait_for(asyncio.shield(drain_task), timeout=10)
+        else:
+            for _ in range(200):
+                if any(s["content"] == pending_response for s in adapter.sent):
+                    break
+                await asyncio.sleep(0.01)
         await adapter.cancel_background_tasks()
 
         # The stale response should NOT have been sent.

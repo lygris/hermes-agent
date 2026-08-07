@@ -109,6 +109,10 @@ async function deleteTheNamedProfile() {
   await act(async () => {
     fireEvent.click(confirm)
   })
+  // ConfirmDialog shows a short "done" beat before closing via setTimeout.
+  // Wait for that close inside the helper so the timer cannot leak past test
+  // teardown and fire after jsdom has removed window.
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull())
 }
 
 describe('ProfilesView', () => {
@@ -147,8 +151,8 @@ describe('ProfilesView', () => {
     await deleteTheNamedProfile()
 
     await waitFor(() => expect(deleteProfile).toHaveBeenCalledWith(NAMED_PROFILE))
-    // The dialog closes once the delete settles; a non-active delete must not re-home.
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull())
+    // The helper waits for the dialog close once the delete settles; a
+    // non-active delete must not re-home.
     expect(selectProfile).not.toHaveBeenCalled()
     expect(setActiveProfile).not.toHaveBeenCalled()
   })

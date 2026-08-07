@@ -225,6 +225,40 @@ class TestStreamingEndToEnd:
 
         asyncio.run(run())
 
+    @pytest.mark.parametrize("state, reply", [
+        (protocol.STATE_INPUT_REQUIRED, "Which repo?"),
+        (protocol.STATE_AUTH_REQUIRED, "Please authenticate GitHub"),
+    ])
+    def test_tasks_subscribe_replays_attention_state_without_waiting(self, monkeypatch, state, reply):
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
+        monkeypatch.setenv("A2A_REPLY_TIMEOUT", "10")
+        adapter, base = _make_live_adapter(monkeypatch)
+
+        async def run():
+            assert await adapter.connect() is True
+            rec = adapter.tasks.create("task-needs-peer", "ctx-needs-peer", "ip:127.0.0.1")
+            adapter.tasks.complete(rec["task_id"], state, reply)
+            started = time.monotonic()
+
+            payloads, events = await asyncio.to_thread(_post_sse, base + "/", {
+                "jsonrpc": "2.0", "id": "2", "method": "tasks/subscribe",
+                "params": {"taskId": rec["task_id"]},
+            })
+
+            elapsed = time.monotonic() - started
+            states = [p["statusUpdate"]["status"]["state"]
+                      for p in payloads if "statusUpdate" in p]
+            messages = [protocol.extract_text(p["statusUpdate"]["status"].get("message", {}))
+                        for p in payloads if "statusUpdate" in p]
+            assert elapsed < 1.0
+            assert states == [state]
+            assert messages == [reply]
+            assert events == []
+            await adapter.disconnect()
+
+        asyncio.run(run())
+
     def test_tasks_subscribe_unknown_task(self, monkeypatch):
         monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
         monkeypatch.delenv("A2A_PEER_TOKENS", raising=False)
@@ -278,6 +312,35 @@ class TestPushSigning:
     def test_falls_back_to_bearer_token(self, monkeypatch):
         monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
         monkeypatch.setenv("A2A_BEARER_TOKEN", "bearer-as-push-secret")
+        assert security.sign_push_payload({"x": 1})
+
+    def test_push_secret_file_signs_payload(self, monkeypatch, tmp_path):
+        secret_file = tmp_path / "a2a-push-secret"
+        secret_file.write_text("push-secret-from-file\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_PUSH_SECRET_FILE", str(secret_file))
+        payload = {"statusUpdate": {"taskId": "task-file"}}
+
+        sig = security.sign_push_payload(payload)
+
+        import hashlib
+        import hmac as hmac_mod
+        expected = hmac_mod.new(
+            b"push-secret-from-file",
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        assert sig == expected
+
+    def test_push_secret_falls_back_to_bearer_token_file(self, monkeypatch, tmp_path):
+        bearer_file = tmp_path / "a2a-bearer"
+        bearer_file.write_text("bearer-file-secret\n", encoding="utf-8")
+        monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.setenv("A2A_BEARER_TOKEN_FILE", str(bearer_file))
+
+        assert security.get_push_secret() == "bearer-file-secret"
         assert security.sign_push_payload({"x": 1})
 
 
@@ -498,6 +561,28 @@ class TestTaskStore:
         assert store.get("t-new")["state"] == protocol.STATE_SUBMITTED
         # Second sweep does nothing (already terminal).
         assert store.fail_orphans(timeout_seconds=300) == []
+
+    def test_fail_orphans_never_expires_attention_states(self):
+        store = protocol.TaskStore()
+        store.create("t-submitted", "c1", "p")
+        store.create("t-working", "c1", "p")
+        store.create("t-input", "c1", "p")
+        store.create("t-auth", "c1", "p")
+        store.set_state("t-working", protocol.STATE_WORKING)
+        store.complete("t-input", protocol.STATE_INPUT_REQUIRED, "Which repo?")
+        store.complete("t-auth", protocol.STATE_AUTH_REQUIRED, "Please authenticate")
+        for rec in store._tasks.values():
+            rec["created_at"] = time.time() - 600
+
+        failed = store.fail_orphans(timeout_seconds=300)
+
+        assert set(failed) == {"t-submitted", "t-working"}
+        input_rec = store.get("t-input")
+        auth_rec = store.get("t-auth")
+        assert input_rec is not None
+        assert auth_rec is not None
+        assert input_rec["state"] == protocol.STATE_INPUT_REQUIRED
+        assert auth_rec["state"] == protocol.STATE_AUTH_REQUIRED
 
     def test_list_newest_first_with_filters(self):
         store = protocol.TaskStore()

@@ -138,7 +138,7 @@ def docker_exec_sh(
 def wait_for_container_ready(
     container: str,
     *,
-    deadline_s: float = 30.0,
+    deadline_s: float = 90.0,
     interval_s: float = 0.25,
 ) -> None:
     """Poll until the container has finished s6 cont-init (stage2 + reconcile).
@@ -152,7 +152,10 @@ def wait_for_container_ready(
 
     Raises ``TimeoutError`` if the container never becomes ready — much
     better than a fixed ``time.sleep()`` that either wastes time on fast
-    machines or flakes on slow ones.
+    machines or flakes on slow ones.  Some CI architectures/runner shapes
+    routinely spend more than 30s in first-boot cont-init when the image is
+    cold, so keep the default deadline generous while still returning
+    immediately on the normal fast path.
     """
     end = time.monotonic() + deadline_s
     while time.monotonic() < end:
@@ -165,8 +168,16 @@ def wait_for_container_ready(
         if r.returncode == 0 and "profile=default" in r.stdout:
             return
         time.sleep(interval_s)
+    logs = subprocess.run(
+        ["docker", "logs", "--tail", "120", container],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    details = (logs.stdout + logs.stderr).strip()
+    suffix = f"\nlast docker logs:\n{details[-4000:]}" if details else ""
     raise TimeoutError(
-        f"container {container} did not finish cont-init within {deadline_s}s"
+        f"container {container} did not finish cont-init within {deadline_s}s{suffix}"
     )
 
 
