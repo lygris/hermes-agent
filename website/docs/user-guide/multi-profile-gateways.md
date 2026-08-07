@@ -259,6 +259,51 @@ multiplexing off the routes are ignored. If a route names a profile that does
 not exist on disk, the gateway logs a warning naming the profile and source and
 falls back to the default home.
 
+## Default gateway desired-state recovery in the s6 Docker image
+
+Inside the s6-overlay Docker image, `/run/service` is tmpfs and is rebuilt on
+every container boot. The root/default profile is the one main inbound gateway:
+it owns the configured Discord/Telegram/etc. front door and, by default, runs
+with the embedded Kanban dispatcher. Named profile gateways are different: they
+remain registered-but-down unless an operator explicitly starts them (or
+multiplexing is disabled and their own persisted `desired_state` is `running`).
+
+The boot reconciler uses this source-owned contract:
+
+- If `$HERMES_HOME/gateway_state.json` exists, its `desired_state` wins. An
+  explicit `desired_state: "stopped"` keeps the default gateway down even when
+  platforms are configured.
+- If the state file is missing and the root/default gateway has any configured
+  platform after `.env`, `config.yaml`, managed scope, and secret-source overlays,
+  the reconciler atomically creates `gateway_state.json` with
+  `desired_state=running` and starts only `gateway-default`.
+- If the file exists but is malformed or is not a JSON object, reconciliation
+  fails visibly with `malformed gateway desired state ...`; it does not silently
+  treat corruption as missing state.
+- Named profile gateways do not inherit the root/default fallback. They stay
+  down when their own state is missing, so worker profile front doors are never
+  accidentally enabled by a default-container restart.
+
+Rollback/ops escape hatch: to keep the default gateway down across restart,
+write a valid stopped intent before restarting the container:
+
+```bash
+python3 - <<'PY'
+import json, pathlib, time
+p = pathlib.Path('/opt/data/gateway_state.json')
+p.write_text(json.dumps({
+    'gateway_state': 'stopped',
+    'desired_state': 'stopped',
+    'timestamp': int(time.time()),
+    'source': 'manual-rollback',
+}) + '\n')
+PY
+```
+
+If a malformed-state boot failure occurs, either repair the JSON to a valid
+`running` or `stopped` intent, or move the bad file aside for forensic review;
+the next boot will then apply the missing-state contract above.
+
 ## Start, stop, or restart all gateways at once
 
 The CLI ships with single-profile lifecycle commands. To act across every

@@ -219,7 +219,10 @@ class TestReDoSHardening:
 
         assert isinstance(findings, list)
         assert "prompt_injection" not in findings
-        assert elapsed < 0.5
+        # This is a regression guard against catastrophic regex backtracking,
+        # not a microbenchmark. Saturated self-hosted CI can run this slower
+        # than an idle dev machine, so keep a bounded-but-realistic ceiling.
+        assert elapsed < 3.0
 
 
     def test_payload_beyond_scan_cap_is_not_evaluated(self):

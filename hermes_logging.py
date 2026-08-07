@@ -33,6 +33,7 @@ import io
 import logging
 import os
 import queue
+import stat
 import sys
 import threading
 from logging.handlers import QueueHandler, QueueListener
@@ -137,6 +138,163 @@ def _is_windows_concurrent_log_lock_timeout(exc: BaseException | None) -> bool:
         and isinstance(exc, RuntimeError)
         and _CONCURRENT_LOG_LOCK_TIMEOUT in str(exc)
     )
+
+
+def _runtime_hermes_ids() -> Optional[tuple[int, int]]:
+    """Return the live runtime ``hermes`` uid/gid when this install has one."""
+    try:
+        import pwd
+
+        ent = pwd.getpwnam("hermes")
+        return int(ent.pw_uid), int(ent.pw_gid)
+    except Exception:
+        return None
+
+
+def _running_as_root() -> bool:
+    get_euid = getattr(os, "geteuid", None)
+    if not callable(get_euid):
+        return False
+    return get_euid() == 0
+
+
+def _profile_log_path_is_confined(path: Path, home: Path) -> bool:
+    """Allow ownership repair only for exact Hermes profile log files."""
+    return _profile_log_root_and_rel(path, home) is not None
+
+
+def _profile_log_root_and_rel(path: Path, home: Path) -> Optional[tuple[Path, tuple[str, ...]]]:
+    """Return trusted Hermes root + relative profile-log path, or ``None``."""
+    if path.name not in {"agent.log", "errors.log", "gateway.log", "gui.log"}:
+        return None
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root().absolute()
+    except Exception:
+        root = home.absolute()
+    path_abs = path.absolute()
+    try:
+        rel = path_abs.relative_to(root)
+    except ValueError:
+        return None
+    if len(rel.parts) == 2 and rel.parts[0] == "logs":
+        return root, rel.parts
+    if (
+        len(rel.parts) == 4
+        and rel.parts[0] == "profiles"
+        and rel.parts[2] == "logs"
+    ):
+        return root, rel.parts
+    return None
+
+
+def _open_dir_fd_from_root(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` via openat, O_DIRECTORY, O_NOFOLLOW each hop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise OSError(f"invalid path component: {part!r}")
+            next_fd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        out = fd
+        fd = -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _open_profile_log_fd_if_root(path: Path, home: Path) -> Optional[int]:
+    """Open a root-created profile log without following symlinks.
+
+    Root-run gateways can create profile ``logs/agent.log`` / ``errors.log`` as
+    root-owned files. Workers run as the ``hermes`` UID and then cannot append.
+    Bind the ownership/mode repair to the exact regular-file descriptor opened
+    with O_NOFOLLOW, then hand that fd to the logging handler. Parent dirs are
+    also opened with O_NOFOLLOW to avoid profile-controlled symlink swaps.
+    """
+    root_rel = _profile_log_root_and_rel(path, home)
+    if not _running_as_root() or root_rel is None:
+        return None
+    ids = _runtime_hermes_ids()
+    if ids is None:
+        return None
+    uid, gid = ids
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    root, rel = root_rel
+    parent_parts = rel[:-1]
+    filename = rel[-1]
+    logs_fd: Optional[int] = None
+    fd: Optional[int] = None
+    try:
+        logs_fd = _open_dir_fd_from_root(root, parent_parts)
+        fd = os.open(
+            filename,
+            os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow,
+            0o600,
+            dir_fd=logs_fd,
+        )
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"refusing non-regular profile log: {path}")
+        os.fchown(fd, uid, gid)
+        mode = st.st_mode & 0o777
+        safe_mode = (mode | 0o600) & ~0o022
+        os.fchmod(fd, safe_mode)
+        out = fd
+        fd = None
+        return out
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if logs_fd is not None:
+            try:
+                os.close(logs_fd)
+            except OSError:
+                pass
+
+
+def _ensure_profile_log_dir(home: Path, log_dir: Path) -> None:
+    """Create/verify ``home/logs`` without following symlinks when root."""
+    if not _running_as_root():
+        log_dir.mkdir(parents=True, exist_ok=True)
+        return
+    try:
+        from hermes_constants import get_default_hermes_root
+
+        root = get_default_hermes_root().absolute()
+    except Exception:
+        root = home.absolute()
+    try:
+        home_rel = home.absolute().relative_to(root)
+    except ValueError:
+        raise OSError(f"refusing root profile log dir outside Hermes root: {log_dir}")
+    home_fd: Optional[int] = None
+    logs_fd: Optional[int] = None
+    try:
+        home_fd = _open_dir_fd_from_root(root, home_rel.parts)
+        try:
+            os.mkdir("logs", 0o700, dir_fd=home_fd)
+        except FileExistsError:
+            pass
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        directory = getattr(os, "O_DIRECTORY", 0)
+        logs_fd = os.open("logs", os.O_RDONLY | directory | nofollow, dir_fd=home_fd)
+    finally:
+        for fd in (logs_fd, home_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
 
 
 # Third-party loggers that are noisy at DEBUG/INFO level.
@@ -302,7 +460,7 @@ def setup_logging(
     global _logging_initialized
     home = hermes_home or get_hermes_home()
     log_dir = home / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_profile_log_dir(home, log_dir)
 
     # Read config defaults (best-effort — config may not be loaded yet).
     cfg_level, cfg_max_size, cfg_backup = _read_logging_config()
@@ -439,6 +597,7 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
 
     def __init__(self, *args, **kwargs):
         from hermes_cli.config import is_managed
+        self._hermes_home = kwargs.pop("hermes_home", None)
         self._managed = is_managed()
         super().__init__(*args, **kwargs)
         # Snapshot the inode of the currently open stream so emit() can
@@ -535,6 +694,17 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
         super().handleError(record)
 
     def _open(self):
+        if self._hermes_home is not None:
+            fd = _open_profile_log_fd_if_root(Path(self.baseFilename), self._hermes_home)
+            if fd is not None:
+                return os.fdopen(
+                    fd,
+                    self.mode,
+                    encoding=self.encoding,
+                    errors=self.errors,
+                )
+            if _running_as_root():
+                raise OSError(f"refusing root profile log open outside confined path: {self.baseFilename}")
         stream = super()._open()
         self._chmod_if_managed()
         return stream
@@ -745,10 +915,17 @@ def _add_rotating_handler(
         ):
             return  # already attached
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    if not _running_as_root():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    handler_home = (
+        path.parent.parent
+        if path.parent.name == "logs"
+        and path.name in {"agent.log", "errors.log", "gateway.log", "gui.log"}
+        else None
+    )
     handler = _ManagedRotatingFileHandler(
         str(path), maxBytes=max_bytes, backupCount=backup_count,
-        encoding="utf-8",
+        encoding="utf-8", hermes_home=handler_home,
     )
     handler.setLevel(level)
     handler.setFormatter(formatter)

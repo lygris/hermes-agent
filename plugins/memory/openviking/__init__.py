@@ -2777,7 +2777,17 @@ class OpenVikingMemoryProvider(MemoryProvider):
             return None
 
         try:
-            settings = _resolve_connection_settings(_load_hermes_openviking_config())
+            if "OPENVIKING_ENDPOINT" in os.environ:
+                # OPENVIKING_ENDPOINT has highest precedence over config/ovcli.
+                # When it is set, avoid the heavier config/plugin load on this
+                # hot refresh path; this keeps concurrent refreshes from
+                # stalling long enough to trip the lock-contention regression
+                # tests. If only another OPENVIKING_* override is present,
+                # still load config so a config-sourced endpoint is preserved.
+                provider_config = {}
+            else:
+                provider_config = _load_hermes_openviking_config()
+            settings = _resolve_connection_settings(provider_config)
         except _OpenVikingEndpointError as exc:
             failed_key = ("invalid-endpoint", str(exc))
             failed = self._failed_refresh

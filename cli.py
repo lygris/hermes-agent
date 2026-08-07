@@ -4455,8 +4455,12 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin, CLIBillingMixin):
             self.max_turns = 500
         
         # Parse and validate toolsets
+        from toolsets import normalize_toolset_names
+
         self.enabled_toolsets = toolsets
-        self.disabled_toolsets = CLI_CONFIG["agent"].get("disabled_toolsets") or []
+        self.disabled_toolsets = normalize_toolset_names(
+            CLI_CONFIG["agent"].get("disabled_toolsets")
+        )
 
         if toolsets and "all" not in toolsets and "*" not in toolsets:
             # Validate each toolset — MCP server names are resolved via

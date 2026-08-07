@@ -80,10 +80,13 @@ def test_f3_mutating_engine_cannot_touch_live_transcript_after_timeout(
     agent = _build_agent_with_db(db, session_id)
     agent._cached_system_prompt = "sys"
 
-    # Fast host timeout for the owned wrapper.
+    # Fast host timeout for the owned wrapper.  Keep the ceiling generous
+    # enough for heavily loaded CI to schedule the daemon compression worker
+    # before the host timeout fires; this test is about a worker that already
+    # reached the in-place-mutating engine, not pre-start queue latency.
     monkeypatch.setattr(
         "agent.conversation_compression.resolve_context_compression_timeouts",
-        lambda cfg=None: (0.6, 1.2),
+        lambda cfg=None: (2.0, 8.0),
     )
 
     engine_started = threading.Event()

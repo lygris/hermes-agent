@@ -466,9 +466,14 @@ class EventBridge:
         except ImportError:
             db_file = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state.db"
         try:
-            self._state_db_mtime = db_file.stat().st_mtime if db_file.exists() else 0.0
+            db_file.stat()
         except OSError:
-            self._state_db_mtime = 0.0
+            pass
+        # Force the first poll after baselining to scan once.  The baseline
+        # has already recorded each existing session's latest timestamp, so the
+        # scan does not replay history, but it avoids dropping a new message
+        # written in the same filesystem timestamp tick as startup.
+        self._state_db_mtime = -1.0
         try:
             self._cached_sessions_index = _load_sessions_index()
         except Exception:

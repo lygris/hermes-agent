@@ -2227,7 +2227,7 @@ def _get_platform_tools(
     include_default_mcp_servers: bool = True,
 ) -> Set[str]:
     """Resolve which individual toolset names are enabled for a platform."""
-    from toolsets import resolve_toolset, TOOLSETS
+    from toolsets import normalize_toolset_names, resolve_toolset, TOOLSETS
 
     platform_toolsets = config.get("platform_toolsets") or {}
     toolset_names = platform_toolsets.get(platform)
@@ -2485,9 +2485,9 @@ def _get_platform_tools(
     # platforms without per-platform toolset configuration.  This runs
     # last so it overrides everything above.
     agent_cfg = config.get("agent") or {}
-    disabled_toolsets = agent_cfg.get("disabled_toolsets") or []
+    disabled_toolsets = normalize_toolset_names(agent_cfg.get("disabled_toolsets"))
     if disabled_toolsets:
-        disabled_set = {str(ts) for ts in disabled_toolsets}
+        disabled_set = set(disabled_toolsets)
         enabled_toolsets -= disabled_set
 
     # #38798: if this platform was explicitly configured but every toolset name

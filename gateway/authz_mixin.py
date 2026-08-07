@@ -395,6 +395,60 @@ class GatewayAuthorizationMixin:
         5. Default: deny
         """
         from gateway.run import logger
+
+        # Multiplex auth gates read profile-scoped allowlists/allow-all flags.
+        # Most inbound message paths already enter ``_profile_runtime_scope``
+        # before reaching this method, but restored/busy/session-maintenance
+        # paths can re-check authorization later with only ``source.profile`` as
+        # routing evidence.  Shared/default adapters can also receive a routed
+        # secondary source while an existing default profile scope is installed.
+        # If either case continues under the wrong scope, ``_platform_gate_env``
+        # reads the process/default profile gates and a secondary profile can
+        # inherit the primary allowlist.  Scope the authorization check at the
+        # choke point so sibling auth paths stay isolated instead of fixing one
+        # call site at a time.
+        try:
+            from agent.secret_scope import (
+                current_secret_scope,
+                is_multiplex_active,
+                reset_secret_scope,
+                set_secret_scope,
+            )
+        except Exception:
+            logger.debug("Multiplex auth scope setup skipped", exc_info=True)
+        else:
+            if is_multiplex_active():
+                resolver = getattr(self, "_resolve_profile_home_for_source", None)
+                if callable(resolver):
+                    profile_home = None
+                    try:
+                        profile_home = resolver(source)
+                    except Exception:
+                        logger.debug("Multiplex auth profile resolution failed", exc_info=True)
+                    if profile_home is not None:
+                        from pathlib import Path
+                        from hermes_constants import get_hermes_home_override
+                        from gateway.run import _profile_runtime_scope
+
+                        target_home = Path(str(profile_home))
+                        current_home = get_hermes_home_override()
+                        current_path = Path(current_home) if current_home else None
+                        if current_secret_scope() is None or (
+                            current_path is not None and current_path != target_home
+                        ):
+                            with _profile_runtime_scope(target_home):
+                                return self._is_user_authorized(source)
+                # Partial test runners or non-standard callers may not carry
+                # the profile-home resolver.  Still fail closed for platform
+                # gates by installing an empty authoritative scope rather than
+                # borrowing process-global allowlists.
+                if current_secret_scope() is None:
+                    token = set_secret_scope({})
+                    try:
+                        return self._is_user_authorized(source)
+                    finally:
+                        reset_secret_scope(token)
+
         # Home Assistant events are system-generated (state changes), not
         # user-initiated messages.  The HASS_TOKEN already authenticates the
         # connection, so HA events are always authorized.
@@ -567,7 +621,7 @@ class GatewayAuthorizationMixin:
 
         # Per-platform allow-all flag (e.g., DISCORD_ALLOW_ALL_USERS=true)
         platform_allow_all_var = platform_allow_all_map.get(source.platform, "")
-        if platform_allow_all_var and _auth_env(platform_allow_all_var).lower() in {"true", "1", "yes"}:
+        if platform_allow_all_var and _platform_gate_env(platform_allow_all_var).lower() in {"true", "1", "yes"}:
             return True
 
         # Adapter-verified role auth: the Discord adapter already confirmed the
@@ -598,13 +652,13 @@ class GatewayAuthorizationMixin:
             return True
 
         # Check platform-specific and global allowlists
-        platform_allowlist = _auth_env(platform_env_map.get(source.platform, ""))
+        platform_allowlist = _platform_gate_env(platform_env_map.get(source.platform, ""))
         group_user_allowlist = ""
         group_chat_allowlist = ""
         if source.chat_type in {"group", "forum"}:
-            group_user_allowlist = _auth_env(platform_group_user_env_map.get(source.platform, ""))
-            group_chat_allowlist = _auth_env(platform_group_chat_env_map.get(source.platform, ""))
-        global_allowlist = _auth_env("GATEWAY_ALLOWED_USERS")
+            group_user_allowlist = _platform_gate_env(platform_group_user_env_map.get(source.platform, ""))
+            group_chat_allowlist = _platform_gate_env(platform_group_chat_env_map.get(source.platform, ""))
+        global_allowlist = _platform_gate_env("GATEWAY_ALLOWED_USERS")
 
         if not platform_allowlist and not group_user_allowlist and not group_chat_allowlist and not global_allowlist:
             # No env allowlist configured. Adapters that own their own
@@ -688,7 +742,7 @@ class GatewayAuthorizationMixin:
                     if user_id in allowed or "*" in allowed:
                         return True
             # No allowlists configured -- check global allow-all flag
-            return _auth_env("GATEWAY_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}
+            return _platform_gate_env("GATEWAY_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}
 
         # Telegram can optionally authorize group traffic by chat ID.
         # Keep this separate from TELEGRAM_GROUP_ALLOWED_USERS, which gates

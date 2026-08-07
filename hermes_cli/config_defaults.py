@@ -2293,6 +2293,21 @@ DEFAULT_CONFIG = {
         # otherwise saturate one profile's local model / API quota /
         # browser pool while leaving other profiles idle.
         "max_in_progress_per_profile": None,
+        # More specific per-profile caps. Values must be positive integers.
+        # Precedence: pool cap > this mapping > legacy scalar above > global
+        # caps. Unknown profile names are ignored with diagnostics instead of
+        # blocking the dispatcher.
+        "max_in_progress_by_profile": {},
+        # Shared resource-pool caps. Use when multiple profiles share one
+        # scarce backend across boards (for example local-work + local-research
+        # both using a single local GPU endpoint). Shape:
+        #   max_in_progress_pools:
+        #     local-gpu:
+        #       profiles: [local-work, local-research]
+        #       max_in_progress: 1
+        # A profile may belong to only one pool; duplicate/unknown profiles are
+        # ignored with diagnostics.
+        "max_in_progress_pools": {},
         # When true, the kanban dispatcher auto-runs the decomposer on
         # tasks that land in Triage (every dispatcher tick). When false,
         # decomposition is manual via `hermes kanban decompose <id>` or
@@ -2308,6 +2323,18 @@ DEFAULT_CONFIG = {
         # worker process (if still running host-locally) is terminated
         # before the reclaim.  0 disables stale detection entirely.
         "dispatch_stale_timeout_seconds": 14400,
+        # Disabled by default. When enabled, each dispatcher tick runs a narrow
+        # source-owned recovery controller before spawning workers. It may only
+        # reclaim/retry/promote existing queue state, apply bounded retry
+        # backoff, materialize one explicitly-declared independent reviewer for
+        # an exact open GitHub PR, or terminalize source-only cards after exact
+        # merged/closed GitHub readback. It never merges, deploys, restarts,
+        # mutates credentials/permissions, deletes data, or infers authority
+        # from free-form labels/comments/prose.
+        "recovery_enabled": False,
+        "recovery_retry_backoff_base_seconds": 60,
+        "recovery_retry_backoff_max_seconds": 900,
+        "recovery_reconcile_limit": 100,
     },
 
     # execute_code settings — controls the tool used for programmatic tool calls.

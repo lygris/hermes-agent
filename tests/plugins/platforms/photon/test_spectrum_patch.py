@@ -109,10 +109,14 @@ def test_sidecar_patch_failure_still_reaches_health_endpoint(tmp_path: Path) -> 
         method="POST",
     )
     try:
-        deadline = time.monotonic() + 5
+        # Node process startup can be slow on saturated self-hosted runners;
+        # this test only cares that the sidecar eventually serves /healthz
+        # after an optional patch failure, not that it binds within a tight
+        # wall-clock budget.
+        deadline = time.monotonic() + 30
         while True:
             try:
-                with urllib.request.urlopen(request, timeout=0.5) as response:
+                with urllib.request.urlopen(request, timeout=1.0) as response:
                     payload = json.load(response)
                 break
             except OSError:

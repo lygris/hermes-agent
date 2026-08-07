@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from hermes_cli.container_boot import (
+    MalformedGatewayStateError,
     ReconcileAction,
     reconcile_profile_gateways,
 )
@@ -83,14 +84,18 @@ def _seed_default_root(
     hermes_home: Path,
     *,
     state: str | None = None,
+    desired_state: str | None = None,
     with_pid: bool = False,
 ) -> None:
     """Populate gateway_state.json / stale runtime files at the
     HERMES_HOME root (the implicit default profile)."""
-    if state is not None:
-        (hermes_home / "gateway_state.json").write_text(json.dumps({
-            "gateway_state": state, "timestamp": 1234567890,
-        }))
+    if state is not None or desired_state is not None:
+        payload: dict[str, object] = {"timestamp": 1234567890}
+        if state is not None:
+            payload["gateway_state"] = state
+        if desired_state is not None:
+            payload["desired_state"] = desired_state
+        (hermes_home / "gateway_state.json").write_text(json.dumps(payload))
     if with_pid:
         (hermes_home / "gateway.pid").write_text(json.dumps(
             {"pid": 99999, "host": "old-container"},
@@ -195,6 +200,240 @@ def test_register_service_overwrites_existing_slot(tmp_path: Path) -> None:
 # Default-profile slot — always registered (PR #30136 review item I1)
 # ---------------------------------------------------------------------------
 
+
+def test_default_gateway_starts_from_configured_missing_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A configured root/default gateway gets a restart-safe run intent.
+
+    Production incident class: after a cache/volume loss removed
+    /opt/data/gateway_state.json, the default Discord-facing gateway was
+    configured but all s6 gateway supervisors came back down. The default
+    gateway is the one main front door, so a missing desired-state file must be
+    healed to running when a messaging platform is configured.
+    """
+    from hermes_cli import container_boot
+
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state="running", action="started",
+    )
+    svc = scandir / "gateway-default"
+    assert (svc / "run").exists()
+    assert not (svc / "down").exists()
+    state = json.loads((tmp_path / "gateway_state.json").read_text())
+    assert state["desired_state"] == "running"
+    assert state["gateway_state"] == "running"
+    assert state["source"] == "configured-default-gateway"
+
+
+def test_default_gateway_starts_from_real_configured_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Config-loader path, not just the monkeypatched probe, drives fallback."""
+    monkeypatch.delenv("DISCORD_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    (tmp_path / "config.yaml").write_text(
+        "platforms:\n"
+        "  discord:\n"
+        "    enabled: true\n"
+        "    token: test-token\n",
+        encoding="utf-8",
+    )
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state="running", action="started",
+    )
+    assert not (scandir / "gateway-default" / "down").exists()
+
+def test_configured_default_no_supervise_argv_keeps_slot_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--no-supervise preserves foreground semantics even when configured."""
+    from hermes_cli import container_boot
+
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path,
+        scandir=scandir,
+        dry_run=False,
+        container_argv=(
+            "/init",
+            "/opt/hermes/docker/main-wrapper.sh",
+            "gateway",
+            "run",
+            "--no-supervise",
+        ),
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state=None, action="registered",
+    )
+    assert (scandir / "gateway-default" / "down").exists()
+    assert not (tmp_path / "gateway_state.json").exists()
+
+
+def test_configured_default_no_supervise_env_keeps_slot_down(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HERMES_GATEWAY_NO_SUPERVISE preserves foreground semantics."""
+    from hermes_cli import container_boot
+
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    monkeypatch.setenv("HERMES_GATEWAY_NO_SUPERVISE", "1")
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state=None, action="registered",
+    )
+    assert (scandir / "gateway-default" / "down").exists()
+    assert not (tmp_path / "gateway_state.json").exists()
+
+
+def test_default_gateway_stopped_intent_wins_even_when_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Configured default does not override an explicit persisted stop."""
+    from hermes_cli import container_boot
+
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    _seed_default_root(tmp_path, state="running", desired_state="stopped")
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state="stopped", action="registered",
+    )
+    assert (scandir / "gateway-default" / "down").exists()
+    state = json.loads((tmp_path / "gateway_state.json").read_text())
+    assert state["desired_state"] == "stopped"
+
+
+def test_configured_default_malformed_state_fails_visibly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Malformed default state is not silently treated as missing state."""
+    import logging
+    from hermes_cli import container_boot
+
+    caplog.set_level(logging.ERROR)
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    (tmp_path / "gateway_state.json").write_text("{not-json", encoding="utf-8")
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    with pytest.raises(MalformedGatewayStateError) as exc:
+        reconcile_profile_gateways(
+            hermes_home=tmp_path, scandir=scandir, dry_run=False,
+        )
+
+    assert str(tmp_path / "gateway_state.json") in str(exc.value)
+    assert not (scandir / "gateway-default").exists()
+    assert any("malformed gateway desired state" in r.message for r in caplog.records)
+
+
+def test_configured_default_symlinked_missing_state_does_not_write_through(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Configured-missing fallback must not replace or follow symlinked state."""
+    import logging
+    from hermes_cli import container_boot
+
+    caplog.set_level(logging.WARNING)
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    outside = tmp_path / "outside-state.json"
+    (tmp_path / "gateway_state.json").symlink_to(outside)
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert actions[0] == ReconcileAction(
+        profile="default", prior_state=None, action="registered",
+    )
+    assert (tmp_path / "gateway_state.json").is_symlink()
+    assert not outside.exists()
+    assert (scandir / "gateway-default" / "down").exists()
+    assert any("symlinked path" in r.message for r in caplog.records)
+
+
+def test_named_profile_missing_state_stays_down_even_when_configured(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Worker/named profile gateways are not default-started by configuration."""
+    from hermes_cli import container_boot
+
+    scandir = tmp_path / "run-service"; scandir.mkdir()
+    _make_profile(tmp_path, "worker", state=None)
+    monkeypatch.setattr(
+        container_boot,
+        "_default_gateway_is_configured",
+        lambda _home: True,
+    )
+
+    actions = reconcile_profile_gateways(
+        hermes_home=tmp_path, scandir=scandir, dry_run=False,
+    )
+
+    assert _named_actions(actions) == [ReconcileAction(
+        profile="worker", prior_state=None, action="registered",
+    )]
+    assert (scandir / "gateway-worker" / "down").exists()
+    assert not (tmp_path / "profiles" / "worker" / "gateway_state.json").exists()
 
 
 
