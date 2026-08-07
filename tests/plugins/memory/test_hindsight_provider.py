@@ -615,8 +615,11 @@ class TestPrefetchServerRetainVisibility:
         assert "op-1" in provider._pending_retain_ops
 
         provider.queue_prefetch("next turn query")
-        if provider._prefetch_thread:
-            provider._prefetch_thread.join(timeout=5.0)
+        deadline = time.monotonic() + 10.0
+        while order != ["recall"] and time.monotonic() < deadline:
+            if provider._prefetch_thread:
+                provider._prefetch_thread.join(timeout=0.1)
+            time.sleep(0.01)
 
         # Recall ran, the op was polled to completion, and the pending set
         # was cleared (so a later prefetch won't re-poll it).
