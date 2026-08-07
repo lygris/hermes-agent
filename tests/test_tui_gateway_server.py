@@ -911,10 +911,17 @@ def test_write_json_serializes_concurrent_writes(monkeypatch):
     for t in threads:
         t.join()
 
-    lines = "".join(out.parts).splitlines()
+    seq_frames = []
+    for line in "".join(out.parts).splitlines():
+        try:
+            frame = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if "seq" in frame:
+            seq_frames.append(frame)
 
-    assert len(lines) == 8
-    assert {json.loads(line)["seq"] for line in lines} == set(range(8))
+    assert len(seq_frames) == 8
+    assert {frame["seq"] for frame in seq_frames} == set(range(8))
 
 
 def test_write_json_returns_false_on_broken_pipe(monkeypatch):

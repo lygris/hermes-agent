@@ -475,6 +475,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
         "compression:\n"
         "  enabled: true\n"
         "  hygiene_timeout_seconds: 0.01\n"
+        "  hygiene_total_ceiling_seconds: 0.05\n"
         "  hygiene_failure_cooldown_seconds: 120\n"
     )
 

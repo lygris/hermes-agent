@@ -36,12 +36,24 @@ def test_root_owned_state_files_repaired_on_boot(
     """Root-owned top-level state files must be chowned to hermes on boot."""
     start_container(built_image, container_name)
 
-    # Create root-owned state files to simulate docker exec (root) writes
+    # Create root-owned state files to simulate docker exec (root) writes.
+    # gateway_state.json is parsed during cont-init reconciliation, so keep it
+    # syntactically valid while still root-owned; malformed-state behavior is
+    # covered by tests/hermes_cli/test_container_boot.py.
     for f in ALLOWLISTED_FILES:
-        docker_exec(
-            container_name, "touch", f"/opt/data/{f}",
-            user="root", timeout=5,
-        )
+        if f == "gateway_state.json":
+            docker_exec_sh(
+                container_name,
+                "printf '%s\n' '{\"gateway_state\":\"stopped\"}' "
+                "> /opt/data/gateway_state.json",
+                user="root",
+                timeout=5,
+            )
+        else:
+            docker_exec(
+                container_name, "touch", f"/opt/data/{f}",
+                user="root", timeout=5,
+            )
 
     # Verify they're root-owned
     r = docker_exec_sh(
