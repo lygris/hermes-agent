@@ -22,6 +22,7 @@
 
 import { spawnSync } from 'node:child_process'
 import * as fs from 'node:fs'
+import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
 
@@ -33,6 +34,81 @@ import { installErrorBannerGuard } from './test'
 const DESKTOP_ROOT = path.resolve(import.meta.dirname, '..')
 const REPO_ROOT = path.resolve(DESKTOP_ROOT, '..', '..')
 const RELEASE_ROOT = path.join(DESKTOP_ROOT, 'release')
+
+interface StaticDistServer {
+  url: string
+  close: () => Promise<void>
+}
+
+function contentTypeFor(filePath: string): string {
+  switch (path.extname(filePath)) {
+    case '.css':
+      return 'text/css; charset=utf-8'
+    case '.html':
+      return 'text/html; charset=utf-8'
+    case '.js':
+    case '.mjs':
+      return 'text/javascript; charset=utf-8'
+    case '.json':
+      return 'application/json; charset=utf-8'
+    case '.png':
+      return 'image/png'
+    case '.svg':
+      return 'image/svg+xml'
+    case '.woff2':
+      return 'font/woff2'
+    default:
+      return 'application/octet-stream'
+  }
+}
+
+async function startStaticDistServer(): Promise<StaticDistServer> {
+  const distRoot = path.join(DESKTOP_ROOT, 'dist')
+  const server = http.createServer((req, res) => {
+    try {
+      const rawPath = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+      const relPath = rawPath === '/' ? 'index.html' : decodeURIComponent(rawPath.replace(/^\/+/, ''))
+      const filePath = path.resolve(distRoot, relPath)
+
+      if (filePath !== distRoot && !filePath.startsWith(`${distRoot}${path.sep}`)) {
+        res.writeHead(403).end('Forbidden')
+        return
+      }
+
+      if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+        res.writeHead(404).end('Not found')
+        return
+      }
+
+      res.writeHead(200, {
+        'Cache-Control': 'no-store',
+        'Content-Type': contentTypeFor(filePath),
+      })
+      fs.createReadStream(filePath).pipe(res)
+    } catch (error) {
+      res.writeHead(500).end(error instanceof Error ? error.message : 'Internal error')
+    }
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject)
+      resolve()
+    })
+  })
+
+  const address = server.address()
+  if (!address || typeof address === 'string') {
+    server.close()
+    throw new Error('Failed to start static desktop dist server')
+  }
+
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    close: () => new Promise(resolve => server.close(() => resolve())),
+  }
+}
 
 // ─── Credential stripping (matches launch.spec.ts) ──────────────────────
 
@@ -217,6 +293,7 @@ function writeEmptyConfig(hermesHome: string): void {
  *  - HERMES_DESKTOP_IGNORE_EXISTING=1 → don't pick up `hermes` from PATH
  *    (we want the dev checkout at REPO_ROOT)
  *  - HERMES_DESKTOP_HERMES_ROOT → REPO_ROOT (dev checkout resolution)
+ *  - HERMES_DESKTOP_DEV_SERVER → loopback static server for built dist/
  *  - HERMES_DESKTOP_APP_NAME → unique-ish per test (avoids single-instance lock)
  *  - XDG_RUNTIME_DIR → ensure Electron has a writable runtime dir on Linux
  */
@@ -245,9 +322,11 @@ export function buildAppEnv(sandbox: Sandbox, extra: Record<string, string> = {}
     // mid-flight — otherwise the quit confirmation waits on a click that no
     // one is there to make, and the worker dies on a teardown timeout.
     HERMES_DESKTOP_SKIP_QUIT_CONFIRM: '1',
-    // Clear dev-server override — we want the built dist/, not a vite server.
-    // The dev-server check in main.ts looks for this env var; if it's set,
-    // it loads from the vite URL instead of the local file.
+    // E2E serves the built dist/ over loopback HTTP instead of file://. Electron
+    // 40 on self-hosted Linux can intermittently fail file:// module graph
+    // fetches with net::ERR_FAILED, leaving #root blank and burning the whole
+    // 45-minute Desktop E2E lane. The static server still exercises the built
+    // renderer artifacts, but through Chromium's HTTP loader.
     ...extra,
   }
 }
@@ -322,18 +401,38 @@ export async function launchDesktop(
   const electronBin = findElectron()
 
   const launchOnce = async (): Promise<{ app: ElectronApplication; page: Page }> => {
+    const staticServer = env.HERMES_DESKTOP_DEV_SERVER ? null : await startStaticDistServer()
+    const launchEnv = staticServer ? { ...env, HERMES_DESKTOP_DEV_SERVER: staticServer.url } : env
+
     // `electron .` loads from the package.json `main` field
     // (dist/electron-main.mjs after build).
-    const app = await _electron.launch({
-      executablePath: electronBin,
-      args: [
-        DESKTOP_ROOT, // `electron .` — the `.` is the desktop package dir
-        '--disable-gpu',
-        '--no-sandbox',
-      ],
-      env,
-      cwd: DESKTOP_ROOT,
-    })
+    let app: ElectronApplication
+    try {
+      app = await _electron.launch({
+        executablePath: electronBin,
+        args: [
+          DESKTOP_ROOT, // `electron .` — the `.` is the desktop package dir
+          '--disable-gpu',
+          '--no-sandbox',
+        ],
+        env: launchEnv,
+        cwd: DESKTOP_ROOT,
+      })
+    } catch (error) {
+      await staticServer?.close()
+      throw error
+    }
+
+    if (staticServer) {
+      const closeApp = app.close.bind(app)
+      app.close = async () => {
+        try {
+          await closeApp()
+        } finally {
+          await staticServer.close()
+        }
+      }
+    }
 
     const page = await app.firstWindow()
 
@@ -359,13 +458,13 @@ export async function launchDesktop(
 
   const firstLaunch = await launchOnce()
 
-  // Self-hosted Linux/Electron occasionally paints the packaged index.html but
+  // Self-hosted Linux/Electron occasionally paints the built index.html but
   // never evaluates the module graph: the page title is present and the body is
-  // attached, yet #root stays empty forever. A renderer-level page.reload() is
-  // not a safe recovery here: CI traces showed the reloaded file:// page issuing
-  // dist asset requests that all failed with net::ERR_FAILED, leaving the
-  // window permanently blank. Restart the Electron process once instead so the
-  // file:// module graph is loaded from a clean browser process/cache state.
+  // attached, yet #root stays empty forever. CI traces showed this on the
+  // file:// path even after a renderer reload; serving the already-built dist/
+  // over a loopback static server avoids Electron's flaky file:// module graph
+  // while still exercising the production bundle. Restart once as an extra
+  // guard against a bad browser-process/cache state.
   if (await waitForRendererMount(firstLaunch.page, 15_000)) {
     return firstLaunch
   }
