@@ -321,53 +321,63 @@ export async function launchDesktop(
 
   const electronBin = findElectron()
 
-  // `electron .` loads from the package.json `main` field
-  // (dist/electron-main.mjs after build).
-  const app = await _electron.launch({
-    executablePath: electronBin,
-    args: [
-      DESKTOP_ROOT, // `electron .` — the `.` is the desktop package dir
-      '--disable-gpu',
-      '--no-sandbox',
-    ],
-    env,
-    cwd: DESKTOP_ROOT,
-  })
+  const launchOnce = async (): Promise<{ app: ElectronApplication; page: Page }> => {
+    // `electron .` loads from the package.json `main` field
+    // (dist/electron-main.mjs after build).
+    const app = await _electron.launch({
+      executablePath: electronBin,
+      args: [
+        DESKTOP_ROOT, // `electron .` — the `.` is the desktop package dir
+        '--disable-gpu',
+        '--no-sandbox',
+      ],
+      env,
+      cwd: DESKTOP_ROOT,
+    })
 
-  const page = await app.firstWindow()
+    const page = await app.firstWindow()
 
-  // Install the error-banner guard so any [role="alert"] that appears
-  // during a test is collected and surfaced in afterEach.
-  installErrorBannerGuard(page)
+    // Install the error-banner guard so any [role="alert"] that appears
+    // during a test is collected and surfaced in afterEach.
+    installErrorBannerGuard(page)
+
+    return { app, page }
+  }
+
+  const waitForRendererMount = async (page: Page, timeout: number): Promise<boolean> => {
+    return page
+      .waitForFunction(
+        () => {
+          const root = document.getElementById('root')
+          return Boolean(root?.childElementCount)
+        },
+        undefined,
+        { timeout },
+      )
+      .then(() => true, () => false)
+  }
+
+  const firstLaunch = await launchOnce()
 
   // Self-hosted Linux/Electron occasionally paints the packaged index.html but
   // never evaluates the module graph: the page title is present and the body is
-  // attached, yet #root stays empty forever.  That poisons the whole E2E worker
-  // because boot/chat/resume specs all share this launch.  Treat it like a
-  // transient renderer-load miss and reload once before returning the fixture.
-  const rendererMounted = await page
-    .waitForFunction(
-      () => {
-        const root = document.getElementById('root')
-        return Boolean(root?.childElementCount)
-      },
-      undefined,
-      { timeout: 15_000 },
-    )
-    .then(() => true, () => false)
-  if (!rendererMounted) {
-    await page.reload()
-    await page.waitForFunction(
-      () => {
-        const root = document.getElementById('root')
-        return Boolean(root?.childElementCount)
-      },
-      undefined,
-      { timeout: 30_000 },
-    )
+  // attached, yet #root stays empty forever. A renderer-level page.reload() is
+  // not a safe recovery here: CI traces showed the reloaded file:// page issuing
+  // dist asset requests that all failed with net::ERR_FAILED, leaving the
+  // window permanently blank. Restart the Electron process once instead so the
+  // file:// module graph is loaded from a clean browser process/cache state.
+  if (await waitForRendererMount(firstLaunch.page, 15_000)) {
+    return firstLaunch
   }
 
-  return { app, page }
+  await firstLaunch.app.close().catch(() => undefined)
+
+  const secondLaunch = await launchOnce()
+  if (!(await waitForRendererMount(secondLaunch.page, 30_000))) {
+    throw new Error('Desktop renderer did not mount #root after a fresh Electron relaunch')
+  }
+
+  return secondLaunch
 }
 
 // ─── Public fixtures ────────────────────────────────────────────────────
