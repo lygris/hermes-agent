@@ -21,6 +21,7 @@ task spawning keeps it constant (1 every time).
 
 import asyncio
 import sys
+import time
 from unittest.mock import AsyncMock
 
 import pytest
@@ -81,6 +82,22 @@ def _count_pmb_frames() -> int:
     return n
 
 
+async def _wait_until(predicate, *, timeout: float = 10.0, interval: float = 0.01):
+    """Wait for an async test invariant without assuming an idle CI loop.
+
+    The Python CI slices run many files concurrently; fixed ~2s polling loops
+    can expire before the next spawned drain task gets scheduled even though
+    the production invariant is fine. Keep these tests bounded, but give the
+    event loop enough wall-clock budget under runner load.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        await asyncio.sleep(interval)
+    return predicate()
+
+
 @pytest.mark.asyncio
 async def test_in_band_drain_does_not_grow_stack():
     """Issue #17758: chained pending-message drains must not recurse.
@@ -112,10 +129,7 @@ async def test_in_band_drain_does_not_grow_stack():
     # Drain the chain.  Each turn schedules the next via the in-band
     # drain block, so we wait until N handler runs have completed and
     # the session has been released.
-    for _ in range(400):
-        if len(depths) >= N and sk not in adapter._active_sessions:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(lambda: len(depths) >= N and sk not in adapter._active_sessions)
 
     await adapter.cancel_background_tasks()
 
@@ -214,7 +228,7 @@ async def test_drain_task_cancellation_releases_session():
     await adapter.handle_message(_make_event(text="M0"))
 
     # Wait for the drain task to actually start running M1.
-    await asyncio.wait_for(drain_hit_handler.wait(), timeout=2)
+    await asyncio.wait_for(drain_hit_handler.wait(), timeout=10)
 
     # Cancel the drain task mid-handler.
     drain_task = adapter._session_tasks.get(sk)
@@ -223,10 +237,9 @@ async def test_drain_task_cancellation_releases_session():
     drain_task.cancel()
 
     # Drain task's finally must release both registries.
-    for _ in range(200):
-        if sk not in adapter._active_sessions and sk not in adapter._session_tasks:
-            break
-        await asyncio.sleep(0.01)
+    await _wait_until(
+        lambda: sk not in adapter._active_sessions and sk not in adapter._session_tasks
+    )
 
     await adapter.cancel_background_tasks()
 
