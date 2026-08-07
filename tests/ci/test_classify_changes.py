@@ -117,22 +117,31 @@ CASES = {
         [".prettierrc"],
         _lanes(python=True, ci_review=True),
     ),
-    "workflow yml → ci_review (also fail-open all)": (
+    "workflow yml → ci_review + python only": (
         [".github/workflows/typecheck.yml"],
-        DEFAULT,
+        _lanes(python=True, ci_review=True),
     ),
-    "composite action → ci_review (also fail-open all)": (
+    "a2a workflow yml → ci_review + python + a2a": (
+        [".github/workflows/a2a-plugin.yml"],
+        _lanes(python=True, a2a=True, ci_review=True),
+    ),
+    "actionlint config → ci_review + python only": (
+        [".github/actionlint.yaml"],
+        _lanes(python=True, ci_review=True),
+    ),
+    "composite action → ci_review + python only": (
         [".github/actions/retry/action.yml"],
-        DEFAULT,
+        _lanes(python=True, ci_review=True),
     ),
     # Normal desktop source doesn't trigger ci_review.
     "desktop src → no ci_review": (
         ["apps/desktop/src/app.tsx"],
         _lanes(frontend=True),
     ),
-    # Fail open: CI-config / empty / blank diffs run everything.
-    ".github change → all": ([".github/workflows/tests.yml"], DEFAULT),
-    "action change → all": ([".github/actions/detect-changes/action.yml"], DEFAULT),
+    # CI config stays in the single always-on job/topology path, not product
+    # JS/docs/Docker lanes; empty/blank diffs still fail open to everything.
+    ".github change → python + ci_review": ([".github/workflows/tests.yml"], _lanes(python=True, ci_review=True)),
+    "action change → python + ci_review": ([".github/actions/detect-changes/action.yml"], _lanes(python=True, ci_review=True)),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }

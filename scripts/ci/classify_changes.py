@@ -24,7 +24,11 @@ never per-PR.
 Contract — *fail open, never closed*. We may run a lane we didn't need, but
 must never skip one a change could break:
 
-* An empty diff, or any ``.github/`` change, runs everything.
+* An empty diff runs everything.
+* ``.github/`` changes run the always-on workflow topology/actionlint checks,
+  Python CI-script tests, and explicit CI review gates, but they do not
+  automatically run product JS/docs/Docker lanes. That keeps private-mirror CI
+  edits from inheriting upstream release packaging overhead.
 * ``python`` is a denylist: skipped only when *every* file is provably prose
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
@@ -53,6 +57,7 @@ _PY_SKIP = ("docs/", "website/") + _FRONTEND
 # apply-patch job. The two-job split means a malicious package.json script
 # can't get push access — it runs on an ephemeral runner with zero write perms.
 _CI_REVIEW_FILES = {
+    ".github/actionlint.yaml",
     ".prettierrc",
 }
 _CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
@@ -126,7 +131,7 @@ def classify(files: list[str]) -> dict[str, bool]:
         "a2a": any(_is_a2a(f) for f in files),
         "ci_review": any(_is_ci_review(f) for f in files),
     }
-    if not files or any(f.startswith(".github/") for f in files):
+    if not files:
         ret["python"] = True
         ret["docker_meta"] = True
         ret["frontend"] = True
