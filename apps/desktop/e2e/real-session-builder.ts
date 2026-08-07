@@ -35,8 +35,7 @@ export interface RealSessionTurn {
 }
 
 export interface RealSessionSpec {
-  /** Session label. The durable row stores no title, so clients fall back to
-   * the preview (the first 60 characters of the first user message). */
+  /** Session label to persist after the first real turn creates the DB row. */
   title: string
   /** Each item becomes one real user prompt followed by the mock provider's reply. */
   turns: readonly (RealSessionTurn | string)[]
@@ -130,6 +129,11 @@ export class RealSessionBuilder {
       if (status !== 'complete') {
         throw new Error(`real session turn failed with status ${status ?? 'unknown'}: ${JSON.stringify(frame.params?.payload)}`)
       }
+    }
+
+    const title = spec.title.trim()
+    if (title) {
+      await this.request('session.title', { session_id: runtimeId, title })
     }
 
     await this.request('session.close', { session_id: runtimeId })
