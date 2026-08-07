@@ -155,6 +155,34 @@ def test_protocol_violation_loop_is_broken(kanban_home: Path) -> None:
             assert kb.get_task(conn, tid).status == "blocked"
 
 
+def test_review_required_checkpoints_do_not_trip_triage_loop_breaker(
+    kanban_home: Path,
+) -> None:
+    """Repeated review checkpoints are expected during human review cycles.
+
+    They must stay sticky-blocked instead of being classified like an
+    unresolved needs_input/capability loop and routed to triage.
+    """
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="review cycle", assignee="worker")
+        for idx in range(kb.BLOCK_RECURRENCE_LIMIT + 2):
+            claimed = kb.claim_task(conn, tid) if idx == 0 else None
+            if idx > 0:
+                assert kb.unblock_task(conn, tid)
+                claimed = kb.claim_task(conn, tid)
+            assert claimed is not None
+            assert kb.block_task(
+                conn,
+                tid,
+                reason=f"review-required: pass {idx} needs human eyes",
+                kind="needs_input",
+                expected_run_id=kb.get_task(conn, tid).current_run_id,
+            )
+            task = kb.get_task(conn, tid)
+            assert task.status == "blocked"
+            assert task.block_recurrences == 1
+
+
 # ---------------------------------------------------------------------------
 # Schema-init recovery on legacy DBs is covered by
 # tests/hermes_cli/test_kanban_db.py::test_connect_migrates_legacy_db_before_optional_column_indexes

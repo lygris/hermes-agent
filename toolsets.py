@@ -23,7 +23,51 @@ Usage:
     all_tools = resolve_toolset("full_stack")
 """
 
+import json
 from typing import List, Dict, Any, Set, Optional
+
+
+def normalize_toolset_names(value: Any) -> List[str]:
+    """Return a de-duplicated list of toolset names from config/CLI values.
+
+    Older ``hermes config set`` flows can leave list-shaped settings such as
+    ``agent.disabled_toolsets`` serialized as a scalar string
+    (``'["local-mcp"]'``).  Toolset consumers must treat that as one disabled
+    toolset, not as an iterable of characters.  Also accept comma-separated
+    strings for hand-edited configs.
+    """
+    if value is None or value is False:
+        return []
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return []
+        if text[0] in "[{":
+            try:
+                parsed = json.loads(text)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                parsed = None
+            if parsed is not None and parsed is not value:
+                return normalize_toolset_names(parsed)
+        candidates = text.split(",") if "," in text else [text]
+    elif isinstance(value, dict):
+        candidates = [key for key, enabled in value.items() if enabled]
+    elif isinstance(value, (list, tuple, set, frozenset)):
+        candidates = []
+        for item in value:
+            candidates.extend(normalize_toolset_names(item))
+    else:
+        candidates = [value]
+
+    result: List[str] = []
+    seen: Set[str] = set()
+    for item in candidates:
+        name = str(item).strip().strip("'\"")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        result.append(name)
+    return result
 
 
 # Shared tool list for CLI and all messaging platform toolsets.

@@ -993,6 +993,12 @@ class Task:
     # Unblock-loop counter. See the column comment in SCHEMA_SQL and
     # ``BLOCK_RECURRENCE_LIMIT``. Reset only on successful completion.
     block_recurrences: int = 0
+    # Explicit JSON authority consumed by hermes_cli.kanban_recovery. Stored as
+    # text so legacy callers do not accidentally treat it as free-form prose.
+    recovery_metadata: Optional[str] = None
+    # Epoch seconds before which the dispatcher should not respawn this ready
+    # task. Set by the recovery controller's bounded retry backoff.
+    recovery_not_before: Optional[int] = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> "Task":
@@ -1086,6 +1092,12 @@ class Task:
                 int(row["block_recurrences"])
                 if "block_recurrences" in keys and row["block_recurrences"] is not None
                 else 0
+            ),
+            recovery_metadata=(
+                row["recovery_metadata"] if "recovery_metadata" in keys else None
+            ),
+            recovery_not_before=(
+                row["recovery_not_before"] if "recovery_not_before" in keys else None
             ),
         )
 
@@ -1274,7 +1286,15 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- ``blocked`` so a cron can't spin it forever. Reset to 0 only on a
     -- successful completion — NOT on unblock (resetting on unblock is exactly
     -- the amnesia that let the loop run unbounded).
-    block_recurrences    INTEGER NOT NULL DEFAULT 0
+    block_recurrences    INTEGER NOT NULL DEFAULT 0,
+    -- Explicit typed metadata consumed by the disabled-by-default recovery
+    -- controller. Free-form task prose, labels, and comments are deliberately
+    -- ignored for authority; only this JSON object may authorize PR readback,
+    -- reviewer materialization, or source-only terminalization.
+    recovery_metadata    TEXT,
+    -- Backoff gate for bounded automatic retries. Ready tasks with this set in
+    -- the future are skipped by the dispatcher until the timestamp elapses.
+    recovery_not_before  INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS task_links (
@@ -2474,6 +2494,12 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
             "block_recurrences INTEGER NOT NULL DEFAULT 0",
         )
 
+    if "recovery_metadata" not in cols:
+        _add_column_if_missing(conn, "tasks", "recovery_metadata", "recovery_metadata TEXT")
+
+    if "recovery_not_before" not in cols:
+        _add_column_if_missing(conn, "tasks", "recovery_not_before", "recovery_not_before INTEGER")
+
     # Indexes over additive ``tasks`` columns must be created after the
     # columns exist. Keeping them in SCHEMA_SQL breaks legacy boards: SQLite
     # parses each statement in ``executescript`` against the live schema, so a
@@ -2487,6 +2513,10 @@ def _migrate_add_optional_columns(conn: sqlite3.Connection) -> None:
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_tasks_session_id ON tasks(session_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_tasks_recovery_not_before "
+        "ON tasks(recovery_not_before)"
     )
 
     # task_events gained a run_id column; back-fill it as NULL for
@@ -3653,8 +3683,14 @@ def add_comment(
             "VALUES (?, ?, ?, ?)",
             (task_id, author.strip(), body.strip(), now),
         )
-        _append_event(conn, task_id, "commented", {"author": author, "len": len(body)})
-        return int(cur.lastrowid or 0)
+        comment_id = int(cur.lastrowid or 0)
+        _append_event(
+            conn,
+            task_id,
+            "commented",
+            {"author": author, "len": len(body), "comment_id": comment_id},
+        )
+        return comment_id
 
 
 def list_comments(conn: sqlite3.Connection, task_id: str) -> list[Comment]:
@@ -4843,7 +4879,7 @@ def complete_task(
     created_cards: Optional[Iterable[str]] = None,
     expected_run_id: Optional[int] = None,
 ) -> bool:
-    """Transition ``running|ready -> done`` and record ``result``.
+    """Transition ``running|ready|blocked|review -> done`` and record ``result``.
 
     Accepts a task that is merely ``ready`` too, so a manual CLI
     completion (``hermes kanban complete <id>``) works without requiring
@@ -4917,7 +4953,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked')
+                   AND status IN ('running', 'ready', 'blocked', 'review')
                 """,
                 (result, now, task_id),
             )
@@ -4934,7 +4970,7 @@ def complete_task(
                        block_kind   = NULL,
                        block_recurrences = 0
                  WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked')
+                   AND status IN ('running', 'ready', 'blocked', 'review')
                    AND current_run_id = ?
                 """,
                 (result, now, task_id, int(expected_run_id)),
@@ -5040,6 +5076,67 @@ def complete_task(
         run_id=run_id,
         summary=(summary if summary is not None else result),
     )
+    return True
+
+
+def supersede_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    reason: str,
+    metadata: Optional[dict] = None,
+) -> bool:
+    """Move a stale/duplicate task to an auditable terminal superseded state.
+
+    Supersession is intentionally distinct from successful completion: it means
+    this card should not spawn more workers because another card / external PR
+    already owns the remaining work.  ``archived`` is terminal for dependency
+    gating (same as ``done``) without pretending this worker completed the
+    original acceptance criteria.
+    """
+    now = int(time.time())
+    clean_reason = (reason or "superseded").strip() or "superseded"
+    with write_txn(conn):
+        cur = conn.execute(
+            """
+            UPDATE tasks
+               SET status       = 'archived',
+                   result       = ?,
+                   completed_at = ?,
+                   claim_lock   = NULL,
+                   claim_expires= NULL,
+                   worker_pid   = NULL,
+                   block_kind   = NULL,
+                   block_recurrences = 0
+             WHERE id = ?
+               AND status IN ('todo', 'ready', 'running', 'blocked', 'review')
+            """,
+            (clean_reason, now, task_id),
+        )
+        if cur.rowcount != 1:
+            return False
+        run_id = _end_run(
+            conn, task_id,
+            outcome="superseded", status="archived",
+            summary=clean_reason,
+            metadata=metadata,
+        )
+        if run_id is None:
+            run_id = _synthesize_ended_run(
+                conn, task_id,
+                outcome="superseded",
+                summary=clean_reason,
+                metadata=metadata,
+            )
+        _append_event(
+            conn,
+            task_id,
+            "superseded",
+            {"reason": clean_reason, "metadata": metadata or None},
+            run_id=run_id,
+        )
+    recompute_ready(conn)
+    _cleanup_workspace(conn, task_id)
     return True
 
 
@@ -5722,9 +5819,19 @@ def block_task(
         # means: blocked → unblocked → about-to-re-block for the same cause.
         # An un-typed (None) block compares as "same" to a prior un-typed block.
         same_cause = prev_kind == kind
-        recurrences = prev_recurrences + 1 if same_cause else 1
+        review_checkpoint = _is_review_required_reason(reason)
+        if review_checkpoint:
+            # ``review-required:`` is a deliberate checkpoint awaiting eyes on
+            # produced work, not a recurring unresolved blocker.  Humans may
+            # unblock/re-run a card several times as review feedback lands;
+            # that must not trip the unblock-loop breaker and route the task to
+            # triage. Genuine needs_input/capability/transient blockers still
+            # use the recurrence counter below.
+            recurrences = 1
+        else:
+            recurrences = prev_recurrences + 1 if same_cause else 1
 
-        if recurrences >= BLOCK_RECURRENCE_LIMIT:
+        if not review_checkpoint and recurrences >= BLOCK_RECURRENCE_LIMIT:
             # Loop detected — stop letting the unblocker spin this task. Route
             # to triage for a human-in-the-loop decision instead of blocked.
             cur = conn.execute(
@@ -6781,11 +6888,206 @@ DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 300  # 5 minutes
 # Within this window a GitHub PR URL in a comment blocks re-spawn.
 _RESPAWN_GUARD_PR_WINDOW = 86400  # 24 hours
 
+# A ready task with an already-open PR should not sit in the dispatcher queue
+# forever, emitting ``respawn_guarded(active_pr)`` once per tick. Give operators
+# one visible guard event, then move the duplicate/stale owner through an
+# explicit terminal supersession path on the next tick. Explicit human requeue
+# events after the PR comment still win and allow a deliberate follow-up run.
+_RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT = 2
+
 # Pattern matching a GitHub PR URL in task comments.
 _RESPAWN_GUARD_PR_URL_RE = re.compile(
     r"https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+",
     re.IGNORECASE,
 )
+
+_RESPAWN_GUARD_PR_HANDOFF_RE = re.compile(
+    r"(^\s*review-required(?:\s+handoff)?\s*:)|"
+    r"(\b(?:pr|pull request)\s+opened\s*:)|"
+    r"(\bopened\s+(?:pr|pull request)\b)|"
+    r"(\"(?:pr_url|pull_request_url)\"\s*:)",
+    re.IGNORECASE,
+)
+
+_REVIEW_REQUIRED_RE = re.compile(r"^\s*review-required\s*:", re.IGNORECASE)
+
+
+def _is_review_required_reason(reason: Optional[str]) -> bool:
+    """Return True for the conventional human-review checkpoint prefix."""
+    return bool(reason and _REVIEW_REQUIRED_RE.search(str(reason)))
+
+
+def _is_structured_pr_handoff(body: str) -> bool:
+    """True when a PR URL appears in a completion/review handoff shape.
+
+    The active-PR guard is allowed to terminalize a duplicate owner, so a bare
+    GitHub PR URL in normal discussion is too broad as an authority signal.
+    Keep the guard scoped to conventional worker handoffs / PR-open notices.
+    """
+    return bool(_RESPAWN_GUARD_PR_HANDOFF_RE.search(body or ""))
+
+
+def _comment_event_id_for_comment(
+    conn: sqlite3.Connection,
+    task_id: str,
+    comment_id: int,
+    timestamp: int,
+) -> int:
+    """Return the durable ``task_events`` cursor for one comment row.
+
+    Comments and events both store integer seconds.  ``add_comment`` also
+    appends a ``commented`` event in the same transaction.  New events carry
+    ``comment_id`` in the payload for an exact join.  Older rows did not, so
+    fall back to matching the Nth same-second comment to the Nth same-second
+    ``commented`` event, which is the insertion order produced by ``add_comment``.
+    """
+    if not timestamp or not comment_id:
+        return 0
+    event_rows = conn.execute(
+        "SELECT id, payload FROM task_events "
+        "WHERE task_id = ? AND kind = 'commented' AND created_at = ?",
+        (task_id, int(timestamp)),
+    ).fetchall()
+    for row in event_rows:
+        payload = row["payload"]
+        if not payload:
+            continue
+        try:
+            data = json.loads(payload)
+        except Exception:
+            continue
+        if int(data.get("comment_id") or 0) == int(comment_id):
+            return int(row["id"] or 0)
+
+    comment_rows = conn.execute(
+        "SELECT id FROM task_comments "
+        "WHERE task_id = ? AND created_at = ? ORDER BY id ASC",
+        (task_id, int(timestamp)),
+    ).fetchall()
+    same_second_comment_ids = [int(row["id"] or 0) for row in comment_rows]
+    try:
+        index = same_second_comment_ids.index(int(comment_id))
+    except ValueError:
+        return 0
+    if index >= len(event_rows):
+        return 0
+    return int(event_rows[index]["id"] or 0)
+
+
+def _recent_pr_refs(
+    conn: sqlite3.Connection,
+    task_id: str,
+    cutoff: int,
+) -> tuple[list[str], int, int]:
+    """Return ``(ordered_pr_urls, latest_comment_at, latest_comment_event_id)``.
+
+    Only structured worker/review handoffs count.  The event id is the durable
+    same-second ordering cursor used to distinguish an explicit requeue that
+    happened after the handoff from an older event with the same timestamp.
+    """
+    urls: list[str] = []
+    seen: set[str] = set()
+    latest_at = 0
+    latest_event_id = 0
+    latest_order_cursor = (0, 0)
+    rows = conn.execute(
+        "SELECT id, body, created_at FROM task_comments "
+        "WHERE task_id = ? AND created_at >= ? ORDER BY created_at ASC, id ASC",
+        (task_id, cutoff),
+    ).fetchall()
+    for row in rows:
+        body = row["body"] or ""
+        if not _is_structured_pr_handoff(body):
+            continue
+        matches = _RESPAWN_GUARD_PR_URL_RE.findall(body)
+        if not matches:
+            continue
+        comment_id = int(row["id"] or 0)
+        comment_at = int(row["created_at"] or 0)
+        comment_event_id = _comment_event_id_for_comment(
+            conn, task_id, comment_id, comment_at,
+        )
+        order_cursor = (comment_at, comment_event_id or comment_id)
+        if order_cursor >= latest_order_cursor:
+            latest_order_cursor = order_cursor
+            latest_at = comment_at
+            latest_event_id = comment_event_id
+        for url in matches:
+            normalized = url.rstrip(".,;:!?)]}")
+            key = normalized.lower()
+            if key not in seen:
+                seen.add(key)
+                urls.append(normalized)
+    return urls, latest_at, latest_event_id
+
+
+def _has_explicit_requeue_after(
+    conn: sqlite3.Connection,
+    task_id: str,
+    timestamp: int,
+    event_id: int = 0,
+) -> bool:
+    """True when an operator explicitly asked for a fresh run after *timestamp*."""
+    if not timestamp:
+        return False
+    if event_id:
+        row = conn.execute(
+            "SELECT 1 FROM task_events "
+            "WHERE task_id = ? "
+            "AND (created_at > ? OR (created_at = ? AND id > ?)) "
+            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed') "
+            "LIMIT 1",
+            (task_id, int(timestamp), int(timestamp), int(event_id)),
+        ).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT 1 FROM task_events "
+            "WHERE task_id = ? AND created_at > ? "
+            "AND kind IN ('status', 'promoted', 'unblocked', 'reclaimed') "
+            "LIMIT 1",
+            (task_id, int(timestamp)),
+        ).fetchone()
+    return row is not None
+
+
+def _active_pr_supersession_metadata(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    now: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Return supersession metadata if an active-PR guard should terminalize.
+
+    The first active-pr tick remains a visible diagnostic.  On the second tick
+    without any explicit requeue after the PR handoff, the ready card is no
+    longer useful work; archive it as ``superseded`` so it cannot emit the same
+    guard forever.  A human ``unblock``/``promote``/status move after the PR
+    comment resets the decision and lets the dispatcher spawn a deliberate
+    amendment run.
+    """
+    now = int(now or time.time())
+    cutoff = now - _RESPAWN_GUARD_PR_WINDOW
+    pr_urls, latest_pr_at, latest_pr_event_id = _recent_pr_refs(conn, task_id, cutoff)
+    if not pr_urls or _has_explicit_requeue_after(
+        conn, task_id, latest_pr_at, latest_pr_event_id,
+    ):
+        return None
+    prior_guards = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_events "
+        "WHERE task_id = ? AND kind = 'respawn_guarded' "
+        "AND created_at >= ? AND payload LIKE '%active_pr%'",
+        (task_id, latest_pr_at),
+    ).fetchone()
+    prior_count = int(prior_guards["n"] if prior_guards else 0)
+    if prior_count + 1 < _RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT:
+        return None
+    return {
+        "reason": "active_pr_guard_terminal_limit",
+        "pr_urls": pr_urls,
+        "latest_pr_comment_at": latest_pr_at,
+        "prior_active_pr_guards": prior_count,
+        "limit": _RESPAWN_GUARD_ACTIVE_PR_TERMINAL_LIMIT,
+    }
 
 
 @dataclass
@@ -6820,6 +7122,17 @@ class DispatchResult:
     subsequent tick when the assignee has capacity. Separate bucket so
     telemetry / dashboards can show "this profile is busy" vs
     "task is genuinely stuck"."""
+    skipped_pool_capped: list[tuple[str, str, str, int, int]] = field(default_factory=list)
+    """Tasks deferred because their assignee's shared resource pool is at cap.
+
+    Each entry is ``(task_id, assignee, pool_name, current_running_count, cap)``.
+    Pool caps are more specific than per-profile caps for deployments where
+    multiple Hermes profiles share a scarce backend (for example one local GPU
+    model endpoint)."""
+    cap_config_warnings: list[str] = field(default_factory=list)
+    """Non-fatal validation warnings for cap configuration (unknown profile
+    names, invalid mapping entries, duplicate pool membership). They surface in
+    CLI/JSON/log diagnostics but never block dispatch of otherwise valid work."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -6834,7 +7147,12 @@ class DispatchResult:
 
     Reasons: ``"blocker_auth"`` (quota/auth error — also auto-blocked),
     ``"recent_success"`` (completed run within guard window),
-    ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    ``"active_pr"`` (recent PR URL in comments).
+    """
+    superseded: list[str] = field(default_factory=list)
+    """Ready tasks terminalized by dispatcher reconciliation because an
+    existing PR/successor already owns the work. These are auditable archived
+    terminal states, not silent respawn skips."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released back to ``ready`` WITHOUT
@@ -8133,13 +8451,16 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
             return "recent_success"
 
     # 4. GitHub PR URL in a recent comment — prior worker already opened a PR.
+    #    Exception: an explicit requeue after the PR handoff is a deliberate
+    #    amendment/retry request and must not be trapped by the PR guard.
     pr_cutoff = now - _RESPAWN_GUARD_PR_WINDOW
-    for c in conn.execute(
-        "SELECT body FROM task_comments WHERE task_id = ? AND created_at >= ?",
-        (task_id, pr_cutoff),
-    ).fetchall():
-        if c["body"] and _RESPAWN_GUARD_PR_URL_RE.search(c["body"]):
-            return "active_pr"
+    pr_urls, latest_pr_at, latest_pr_event_id = _recent_pr_refs(conn, task_id, pr_cutoff)
+    if pr_urls:
+        if _has_explicit_requeue_after(
+            conn, task_id, latest_pr_at, latest_pr_event_id,
+        ):
+            return None
+        return "active_pr"
 
     return None
 
@@ -8201,6 +8522,199 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return False
 
 
+def _normalize_dispatch_caps(
+    *,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
+) -> tuple[dict[str, int], dict[str, tuple[str, int]], list[str]]:
+    """Validate and normalize profile/pool dispatcher caps.
+
+    Returns ``(profile_caps, pool_caps_by_profile, warnings)``. Invalid or
+    unknown profile entries are warnings rather than hard failures so a typo in
+    one diagnostic-only cap does not stop unrelated workers from dispatching.
+    """
+    warnings: list[str] = []
+    profile_caps: dict[str, int] = {}
+    pool_caps: dict[str, tuple[str, int]] = {}
+
+    def _valid_profile(name: str) -> bool:
+        try:
+            from hermes_cli.profiles import profile_exists  # type: ignore
+
+            return bool(profile_exists(name))
+        except Exception:
+            return True
+
+    def _parse_cap(value: Any) -> Optional[int]:
+        try:
+            parsed = int(value)
+        except (TypeError, ValueError):
+            return None
+        return parsed if parsed >= 1 else None
+
+    if isinstance(max_in_progress_by_profile, dict):
+        for raw_name, raw_cap in max_in_progress_by_profile.items():
+            name = str(raw_name or "").strip()
+            if not name:
+                warnings.append("kanban.max_in_progress_by_profile contains an empty profile name; ignoring")
+                continue
+            cap = _parse_cap(raw_cap)
+            if cap is None:
+                warnings.append(
+                    f"kanban.max_in_progress_by_profile.{name}={raw_cap!r} is not a positive integer; ignoring"
+                )
+                continue
+            if not _valid_profile(name):
+                warnings.append(
+                    f"kanban.max_in_progress_by_profile references unknown profile {name!r}; ignoring"
+                )
+                continue
+            profile_caps[name] = cap
+    elif max_in_progress_by_profile is not None:
+        warnings.append("kanban.max_in_progress_by_profile must be a mapping; ignoring")
+
+    if isinstance(max_in_progress_pools, dict):
+        for raw_pool, raw_cfg in max_in_progress_pools.items():
+            pool_name = str(raw_pool or "").strip()
+            if not pool_name:
+                warnings.append("kanban.max_in_progress_pools contains an empty pool name; ignoring")
+                continue
+            if not isinstance(raw_cfg, dict):
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name} must be a mapping; ignoring"
+                )
+                continue
+            cap = _parse_cap(
+                raw_cfg.get("max_in_progress", raw_cfg.get("cap"))
+            )
+            if cap is None:
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name}.max_in_progress is not a positive integer; ignoring"
+                )
+                continue
+            profiles = raw_cfg.get("profiles", [])
+            if isinstance(profiles, str):
+                profiles = [profiles]
+            if not isinstance(profiles, (list, tuple, set)):
+                warnings.append(
+                    f"kanban.max_in_progress_pools.{pool_name}.profiles must be a list; ignoring"
+                )
+                continue
+            for raw_name in profiles:
+                name = str(raw_name or "").strip()
+                if not name:
+                    warnings.append(
+                        f"kanban.max_in_progress_pools.{pool_name} contains an empty profile name; ignoring"
+                    )
+                    continue
+                if not _valid_profile(name):
+                    warnings.append(
+                        f"kanban.max_in_progress_pools.{pool_name} references unknown profile {name!r}; ignoring"
+                    )
+                    continue
+                if name in pool_caps:
+                    old_pool, _old_cap = pool_caps[name]
+                    warnings.append(
+                        f"profile {name!r} appears in multiple kanban.max_in_progress_pools ({old_pool!r}, {pool_name!r}); keeping {old_pool!r}"
+                    )
+                    continue
+                pool_caps[name] = (pool_name, cap)
+    elif max_in_progress_pools is not None:
+        warnings.append("kanban.max_in_progress_pools must be a mapping; ignoring")
+
+    return profile_caps, pool_caps, warnings
+
+
+def _global_pool_dispatch_lock_path() -> Path:
+    """Return the cross-board lock anchor for shared worker-pool caps.
+
+    Board-local dispatch locks prevent two dispatchers from racing on the same
+    SQLite DB. Shared pools are explicitly cross-board resources, so a board
+    lock alone is not enough: two boards could both observe the same pool as
+    empty and spawn into it concurrently. When pool caps are configured, the
+    dispatcher serializes ticks through this shared lock before doing the
+    normal count/claim work.
+    """
+    return kanban_home() / "kanban" / "global-worker-pools"
+
+
+def _running_assignee_counts_for_board(conn: sqlite3.Connection) -> dict[str, int]:
+    """Return running-task counts by assignee for one already-open board DB."""
+    counts: dict[str, int] = {}
+    for row in conn.execute(
+        "SELECT assignee, COUNT(*) AS n FROM tasks "
+        "WHERE status = 'running' AND assignee IS NOT NULL "
+        "GROUP BY assignee"
+    ):
+        counts[str(row["assignee"])] = int(row["n"])
+    return counts
+
+
+def _running_assignee_counts_across_boards(
+    conn: sqlite3.Connection,
+    *,
+    current_board: Optional[str],
+) -> tuple[dict[str, int], list[str]]:
+    """Return running-task counts by assignee across every active board.
+
+    Pool caps model shared resources such as a single local GPU endpoint. Those
+    resources are shared by profiles, not by board, so the count must include
+    running workers from other boards too. The current board uses the caller's
+    existing connection so any just-reclaimed/just-timed-out state in this tick
+    is reflected without opening a second connection to the same DB.
+    """
+    warnings: list[str] = []
+    counts: dict[str, int] = {}
+    try:
+        current = _normalize_board_slug(current_board) or get_current_board()
+    except Exception:
+        current = DEFAULT_BOARD
+
+    slugs: list[str] = []
+    seen: set[str] = set()
+
+    def _add_slug(value: Optional[str]) -> None:
+        try:
+            slug = _normalize_board_slug(value) or DEFAULT_BOARD
+        except Exception:
+            return
+        if slug not in seen:
+            seen.add(slug)
+            slugs.append(slug)
+
+    _add_slug(current)
+    try:
+        for meta in list_boards(include_archived=False):
+            _add_slug(meta.get("slug") if isinstance(meta, dict) else None)
+    except Exception as exc:
+        warnings.append(
+            f"failed to enumerate kanban boards for shared pool counts: {exc}"
+        )
+
+    def _merge(board_counts: Mapping[str, int]) -> None:
+        for assignee, n in board_counts.items():
+            counts[assignee] = counts.get(assignee, 0) + int(n)
+
+    for slug in slugs:
+        if slug == current:
+            try:
+                _merge(_running_assignee_counts_for_board(conn))
+            except sqlite3.Error as exc:
+                warnings.append(
+                    f"failed to count running workers on kanban board {slug!r}: {exc}"
+                )
+            continue
+        try:
+            with connect_closing(board=slug) as other_conn:
+                _merge(_running_assignee_counts_for_board(other_conn))
+        except Exception as exc:
+            warnings.append(
+                f"failed to count running workers on kanban board {slug!r}: {exc}"
+            )
+    return counts, warnings
+
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -8214,6 +8728,8 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -8248,27 +8764,44 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_by_profile=max_in_progress_by_profile,
+            max_in_progress_pools=max_in_progress_pools,
         )
-    with _dispatch_tick_lock(db_path) as held:
-        if not held:
-            return DispatchResult(skipped_locked=True)
-        result = _dispatch_once_locked(
-            conn,
-            spawn_fn=spawn_fn,
-            ttl_seconds=ttl_seconds,
-            dry_run=dry_run,
-            max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
-            failure_limit=failure_limit,
-            stale_timeout_seconds=stale_timeout_seconds,
-            board=board,
-            default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
-        )
-        # Still under the dispatch lock: opportunistically truncate the WAL
-        # at a coarse interval so it cannot grow unbounded between restarts.
-        _maybe_checkpoint_wal(conn, db_path)
-        return result
+    def _run_under_board_lock() -> DispatchResult:
+        with _dispatch_tick_lock(db_path) as held:
+            if not held:
+                return DispatchResult(skipped_locked=True)
+            result = _dispatch_once_locked(
+                conn,
+                spawn_fn=spawn_fn,
+                ttl_seconds=ttl_seconds,
+                dry_run=dry_run,
+                max_spawn=max_spawn,
+                max_in_progress=max_in_progress,
+                failure_limit=failure_limit,
+                stale_timeout_seconds=stale_timeout_seconds,
+                board=board,
+                default_assignee=default_assignee,
+                max_in_progress_per_profile=max_in_progress_per_profile,
+                max_in_progress_by_profile=max_in_progress_by_profile,
+                max_in_progress_pools=max_in_progress_pools,
+            )
+            # Still under the dispatch lock: opportunistically truncate the WAL
+            # at a coarse interval so it cannot grow unbounded between restarts.
+            _maybe_checkpoint_wal(conn, db_path)
+            return result
+
+    if isinstance(max_in_progress_pools, dict) and max_in_progress_pools:
+        # Shared worker pools are global across boards. Take the cross-board
+        # pool lock first so two pool-aware boards cannot race into the same
+        # scarce resource, then take the normal board lock so an older/empty
+        # config dispatcher on the same board cannot write concurrently.
+        with _dispatch_tick_lock(_global_pool_dispatch_lock_path()) as held:
+            if not held:
+                return DispatchResult(skipped_locked=True)
+            return _run_under_board_lock()
+
+    return _run_under_board_lock()
 
 
 def _dispatch_once_locked(
@@ -8284,6 +8817,8 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[str] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    max_in_progress_by_profile: Optional[dict[str, Any]] = None,
+    max_in_progress_pools: Optional[dict[str, Any]] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -8362,11 +8897,16 @@ def _dispatch_once_locked(
         "WHERE status = 'ready' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
-    # Honour kanban.max_in_progress: if the board already has enough running
-    # tasks, skip spawning this tick so slow workers (local LLMs,
-    # resource-constrained hosts) can finish what they have before more tasks
-    # pile up and time out.
-    if max_in_progress is not None and ready_rows:
+    review_rows = conn.execute(
+        "SELECT id, assignee FROM tasks "
+        "WHERE status = 'review' AND claim_lock IS NULL "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    # Honour kanban.max_in_progress for both ready and review queues: if the
+    # board already has enough running tasks, skip spawning this tick so slow
+    # workers (local LLMs, resource-constrained hosts) can finish what they have
+    # before more tasks pile up and time out.
+    if max_in_progress is not None and (ready_rows or review_rows):
         in_progress = conn.execute(
             "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
         ).fetchone()[0]
@@ -8377,26 +8917,37 @@ def _dispatch_once_locked(
         if max_spawn is None or max_spawn > remaining:
             max_spawn = remaining
     spawned = 0
-    # Per-profile concurrency cap (#21582): when set, track how many
-    # workers each assignee already has in flight, and refuse to spawn
-    # when this would push that assignee past the cap. Prevents
-    # fan-out workloads from melting a single profile's local model /
-    # API quota / browser pool while leaving other profiles idle.
-    # Tasks blocked this way go to skipped_per_profile_capped (not
-    # skipped_unassigned — the operator-actionable signal is different:
-    # "this profile is busy, try again later" not "this needs routing").
-    _per_profile_cap = max_in_progress_per_profile if (
+    # Per-profile and pool concurrency caps. Precedence:
+    # 1. max_in_progress_pools — shared resource pools across profiles
+    # 2. max_in_progress_by_profile — profile-specific mapping
+    # 3. max_in_progress_per_profile — legacy scalar fallback
+    # 4. max_in_progress / max_spawn — existing board-wide caps above
+    _legacy_per_profile_cap = max_in_progress_per_profile if (
         isinstance(max_in_progress_per_profile, int)
         and max_in_progress_per_profile > 0
     ) else None
+    _per_profile_caps, _pool_caps, _cap_warnings = _normalize_dispatch_caps(
+        max_in_progress_by_profile=max_in_progress_by_profile,
+        max_in_progress_pools=max_in_progress_pools,
+    )
+    result.cap_config_warnings.extend(_cap_warnings)
     _per_profile_running: dict[str, int] = {}
-    if _per_profile_cap is not None:
-        for prow in conn.execute(
-            "SELECT assignee, COUNT(*) AS n FROM tasks "
-            "WHERE status = 'running' AND assignee IS NOT NULL "
-            "GROUP BY assignee"
-        ):
-            _per_profile_running[prow["assignee"]] = int(prow["n"])
+    if _legacy_per_profile_cap is not None or _per_profile_caps:
+        _per_profile_running = _running_assignee_counts_for_board(conn)
+    _pool_running: dict[str, int] = {}
+    if _pool_caps:
+        _pool_names = sorted({pool_name for pool_name, _ in _pool_caps.values()})
+        _pool_running = {pool_name: 0 for pool_name in _pool_names}
+        all_running, count_warnings = _running_assignee_counts_across_boards(
+            conn, current_board=board,
+        )
+        result.cap_config_warnings.extend(count_warnings)
+        for assignee, count in all_running.items():
+            pool_entry = _pool_caps.get(assignee)
+            if pool_entry is None:
+                continue
+            pool_name, _cap = pool_entry
+            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + int(count)
     # Normalize default_assignee once: empty/whitespace string → None so the
     # rest of the loop can use ``if default_assignee:`` as a single check.
     # We also resolve profile_exists once here for the same reason.
@@ -8413,6 +8964,44 @@ def _dispatch_once_locked(
             # bucket it as nonspawnable if the profile genuinely isn't
             # there, with the existing diagnostic.
             _default_assignee_resolved = True
+    def _profile_cap_for(assignee: Optional[str]) -> Optional[int]:
+        if not assignee:
+            return None
+        # Pool membership is the most-specific cap. Do not let a lower scalar or
+        # per-profile mapping reduce a profile inside a shared pool; the pool's
+        # aggregate cap is the effective limit for that resource.
+        if assignee in _pool_caps:
+            return None
+        return _per_profile_caps.get(assignee, _legacy_per_profile_cap)
+
+    def _cap_allows(task_id: str, assignee: str) -> bool:
+        pool_entry = _pool_caps.get(assignee)
+        if pool_entry is not None:
+            pool_name, pool_cap = pool_entry
+            current = _pool_running.get(pool_name, 0)
+            if current >= pool_cap:
+                result.skipped_pool_capped.append(
+                    (task_id, assignee, pool_name, current, pool_cap)
+                )
+                return False
+        per_profile_cap = _profile_cap_for(assignee)
+        if per_profile_cap is not None:
+            current = _per_profile_running.get(assignee, 0)
+            if current >= per_profile_cap:
+                result.skipped_per_profile_capped.append((task_id, assignee, current))
+                return False
+        return True
+
+    def _record_cap_spawn(assignee: Optional[str]) -> None:
+        if not assignee:
+            return
+        if _profile_cap_for(assignee) is not None:
+            _per_profile_running[assignee] = _per_profile_running.get(assignee, 0) + 1
+        pool_entry = _pool_caps.get(assignee)
+        if pool_entry is not None:
+            pool_name, _pool_cap = pool_entry
+            _pool_running[pool_name] = _pool_running.get(pool_name, 0) + 1
+
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
@@ -8483,19 +9072,8 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
-        # Per-profile concurrency cap (#21582): even if there's global
-        # headroom, refuse to spawn for an assignee that's already at
-        # its in-flight cap. Prevents one profile's local model / API
-        # quota / browser pool from being overwhelmed by a fan-out
-        # while the global max_in_progress / max_spawn caps still allow
-        # work on OTHER profiles.
-        if _per_profile_cap is not None:
-            current = _per_profile_running.get(row_assignee, 0)
-            if current >= _per_profile_cap:
-                result.skipped_per_profile_capped.append(
-                    (row["id"], row_assignee, current)
-                )
-                continue
+        if not _cap_allows(row["id"], row_assignee):
+            continue
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
         # blocker (quota / auth). The guard defers the spawn this tick so
@@ -8504,8 +9082,45 @@ def _dispatch_once_locked(
         # still trips the auto-block circuit breaker after failure_limit
         # consecutive failures, so a persistent auth error eventually
         # blocks via the normal path rather than on first occurrence.
+        recovery_gate = conn.execute(
+            "SELECT recovery_not_before FROM tasks WHERE id = ?",
+            (row["id"],),
+        ).fetchone()
+        if (
+            recovery_gate is not None
+            and recovery_gate["recovery_not_before"] is not None
+            and int(recovery_gate["recovery_not_before"]) > int(time.time())
+        ):
+            result.respawn_guarded.append((row["id"], "recovery_backoff"))
+            if not dry_run:
+                with write_txn(conn):
+                    _append_event(
+                        conn,
+                        row["id"],
+                        "respawn_guarded",
+                        {
+                            "reason": "recovery_backoff",
+                            "not_before": int(recovery_gate["recovery_not_before"]),
+                        },
+                    )
+            continue
         guard_reason = check_respawn_guard(conn, row["id"])
         if guard_reason is not None:
+            if guard_reason == "active_pr" and not dry_run:
+                supersession = _active_pr_supersession_metadata(conn, row["id"])
+                if supersession is not None:
+                    reason = (
+                        "Superseded: task already has an active PR handoff and "
+                        "kept returning to ready without an explicit post-PR requeue."
+                    )
+                    if supersede_task(
+                        conn,
+                        row["id"],
+                        reason=reason,
+                        metadata=supersession,
+                    ):
+                        result.superseded.append(row["id"])
+                        continue
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was
             # skipped when reading `hermes kanban tail` — without
@@ -8519,14 +9134,10 @@ def _dispatch_once_locked(
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
-            # Increment per-profile counter even in dry_run so the cap
-            # check sees the would-be spawn on subsequent iterations.
-            # Without this, dry_run reports every task as spawnable and
-            # under-reports the capped subset (#21582).
-            if _per_profile_cap is not None and row_assignee:
-                _per_profile_running[row_assignee] = (
-                    _per_profile_running.get(row_assignee, 0) + 1
-                )
+            # Increment counters even in dry_run so later iterations see the
+            # would-be spawn and report capped work accurately.
+            if row_assignee:
+                _record_cap_spawn(row_assignee)
             continue
         claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8575,13 +9186,9 @@ def _dispatch_once_locked(
             # complete_task).
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
-            # Track the new in-flight count for this profile so later
-            # iterations in this same tick respect the per-profile cap
-            # (#21582). Subsequent ticks re-query from the DB.
-            if _per_profile_cap is not None and claimed.assignee:
-                _per_profile_running[claimed.assignee] = (
-                    _per_profile_running.get(claimed.assignee, 0) + 1
-                )
+            # Track the new in-flight counts so later iterations in this same
+            # tick respect both per-profile and shared-pool caps.
+            _record_cap_spawn(claimed.assignee)
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),
@@ -8599,11 +9206,6 @@ def _dispatch_once_locked(
     # Same concurrency model as ready dispatch: review spawns count
     # against max_spawn alongside ready tasks, so the total number of
     # running workers stays bounded.
-    review_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
-        "WHERE status = 'review' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
-    ).fetchall()
     for row in review_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
@@ -8617,8 +9219,11 @@ def _dispatch_once_locked(
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
             continue
+        if not _cap_allows(row["id"], row["assignee"]):
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
+            _record_cap_spawn(row["assignee"])
             continue
         claimed = claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8663,6 +9268,7 @@ def _dispatch_once_locked(
                 _set_worker_pid(conn, claimed.id, int(pid))
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
+            _record_cap_spawn(claimed.assignee)
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),
@@ -8710,6 +9316,136 @@ def worker_log_rotation_config(kanban_cfg: Optional[dict] = None) -> tuple[int, 
 
 def _rotated_log_path(log_path: Path, generation: int) -> Path:
     return log_path.with_suffix(log_path.suffix + f".{generation}")
+
+
+_WORKER_LOG_NAME_RE = re.compile(r"^t_[0-9a-f]{8}\.log$")
+
+
+def _looks_like_worker_task_log(log_path: Path) -> bool:
+    """Return true for the per-task log filename shape the dispatcher owns."""
+    return bool(_WORKER_LOG_NAME_RE.fullmatch(log_path.name))
+
+
+def _runtime_hermes_ids() -> Optional[tuple[int, int]]:
+    """Return the runtime ``hermes`` uid/gid when available.
+
+    Docker images may remap the in-image ``hermes`` account via PUID/PGID at
+    boot, so callers must resolve the account live instead of hard-coding
+    10000:10000. Host installs may not have a ``hermes`` account; in that case
+    there is nothing sensible for a root dispatcher to chown to.
+    """
+    try:
+        import pwd
+
+        ent = pwd.getpwnam("hermes")
+        return int(ent.pw_uid), int(ent.pw_gid)
+    except Exception:
+        return None
+
+
+def _running_as_root() -> bool:
+    get_euid = getattr(os, "geteuid", None)
+    if not callable(get_euid):
+        return False
+    return get_euid() == 0
+
+
+def _open_dir_fd_from_root(root: Path, parts: tuple[str, ...]) -> int:
+    """Open ``root/parts`` via openat, O_DIRECTORY, O_NOFOLLOW each hop."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    directory = getattr(os, "O_DIRECTORY", 0)
+    fd = os.open(str(root), os.O_RDONLY | directory | nofollow)
+    try:
+        for part in parts:
+            if part in {"", ".", ".."}:
+                raise OSError(f"invalid path component: {part!r}")
+            next_fd = os.open(part, os.O_RDONLY | directory | nofollow, dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+        out = fd
+        fd = -1
+        return out
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _worker_log_root_and_rel(log_path: Path) -> Optional[tuple[Path, tuple[str, ...]]]:
+    """Return trusted kanban root + relative task-log path, or ``None``."""
+    if not _looks_like_worker_task_log(log_path):
+        return None
+    try:
+        root = kanban_home().absolute()
+    except Exception:
+        return None
+    path_abs = log_path.absolute()
+    try:
+        rel = path_abs.relative_to(root)
+    except ValueError:
+        return None
+    if len(rel.parts) == 3 and rel.parts[:2] == ("kanban", "logs"):
+        return root, rel.parts
+    if (
+        len(rel.parts) == 5
+        and rel.parts[0] == "kanban"
+        and rel.parts[1] == "boards"
+        and rel.parts[3] == "logs"
+    ):
+        return root, rel.parts
+    return None
+
+
+def _open_worker_log_for_append(log_path: Path):
+    """Open a worker log for append and make root-created logs appendable.
+
+    In the s6 container, the gateway supervisor can run the dispatcher in a
+    root context while worker profiles run as the unprivileged ``hermes`` user.
+    A plain ``open(..., "ab")`` therefore creates ``t_*.log`` as root-owned
+    0644, and retries/reassigned workers later cannot append.  When this
+    dispatcher is root, repair only the exact per-task log fd it just opened:
+    chown it to the live hermes UID/GID and strip group/other write bits.  No
+    directory sweeps and no world-writable modes.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    root_rel = _worker_log_root_and_rel(log_path) if _running_as_root() else None
+    root_fd: Optional[int] = None
+    fd: Optional[int] = None
+    if _running_as_root() and root_rel is None:
+        raise OSError(f"refusing root worker-log open outside confined path: {log_path}")
+    try:
+        if root_rel is not None:
+            root, rel = root_rel
+            root_fd = _open_dir_fd_from_root(root, rel[:-1])
+            fd = os.open(rel[-1], flags, 0o644, dir_fd=root_fd)
+        else:
+            fd = os.open(str(log_path), flags, 0o644)
+        if _running_as_root() and _looks_like_worker_task_log(log_path):
+            ids = _runtime_hermes_ids()
+            if ids is not None:
+                uid, gid = ids
+                try:
+                    os.fchown(fd, uid, gid)
+                except OSError as exc:
+                    _log.debug("kanban worker: chown log %s skipped (%s)", log_path, exc)
+            try:
+                mode = os.fstat(fd).st_mode & 0o777
+                safe_mode = (mode | 0o600) & ~0o022
+                if safe_mode != mode:
+                    os.fchmod(fd, safe_mode)
+            except OSError as exc:
+                _log.debug("kanban worker: chmod log %s skipped (%s)", log_path, exc)
+        out = os.fdopen(fd, "ab")
+        fd = None
+        return out
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        raise
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
 
 
 def _rotate_worker_log(
@@ -8935,6 +9671,166 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         return None
 
 
+def _worker_profile_preflight_error(profile_arg: str, hermes_home: str) -> Optional[str]:
+    """Return a metadata-only access error for a worker profile, if any.
+
+    Kanban workers boot through a profile-scoped ``HERMES_HOME`` and fail very
+    early when profile-owned material is unreadable or unwritable by the
+    dispatcher/runtime UID (the common Docker failure is a root-owned 0600
+    ``auth.json`` or root-owned log file created by ``docker exec``).  Check the
+    paths the worker must touch before spawning so the task records a clear
+    spawn failure instead of repeatedly launching doomed children.
+
+    This is deliberately a *preflight*, not a repair routine: it reports only
+    path metadata (uid/gid/mode), never reads credential contents, and leaves
+    live ownership changes to an explicit operator action.
+    """
+    profile_dir = Path(hermes_home)
+    findings: list[str] = []
+    max_findings = 20
+
+    def _effective_id(kind: str) -> Any:
+        primary = getattr(os, f"gete{kind}", None)
+        fallback = getattr(os, f"get{kind}", None)
+        for fn in (primary, fallback):
+            if fn is None:
+                continue
+            try:
+                return fn()
+            except OSError:
+                pass
+        return "unknown"
+
+    def _label(path: Path) -> str:
+        try:
+            return str(path.relative_to(profile_dir)) or "."
+        except ValueError:
+            return str(path)
+
+    def _meta(path: Path) -> str:
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            return "missing"
+        except PermissionError:
+            return "metadata=permission-denied"
+        except OSError as exc:
+            return f"metadata-error={type(exc).__name__}"
+        return f"uid={st.st_uid} gid={st.st_gid} mode=0o{st.st_mode & 0o777:o}"
+
+    def _add(path: Path, need: str, reason: str) -> None:
+        if len(findings) >= max_findings:
+            return
+        findings.append(
+            f"{_label(path)} needs {need} ({reason}; {_meta(path)})"
+        )
+
+    def _require_existing(path: Path, mask: int, need: str, reason: str) -> None:
+        if len(findings) >= max_findings:
+            return
+        try:
+            exists = path.exists()
+        except OSError:
+            _add(path, need, reason)
+            return
+        if not exists:
+            return
+        if not os.access(path, mask):
+            _add(path, need, reason)
+
+    # Profile root must be traversable and writable so first-run logs/session
+    # files can be materialized by the worker UID.
+    if not profile_dir.is_dir():
+        return (
+            f"kanban worker profile preflight failed for {profile_arg!r}: "
+            f"profile directory does not exist at {profile_dir}"
+        )
+    if not os.access(profile_dir, os.R_OK | os.W_OK | os.X_OK):
+        _add(profile_dir, "read/write/traverse", "profile root must be usable by worker")
+
+    # Top-level files read or mutated during worker startup/auth/session flows.
+    for rel in ("auth.json", ".env", "auth.lock"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "credential/auth state must remain refreshable by worker",
+        )
+    for rel in ("config.yaml", "SOUL.md"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK,
+            "read",
+            "profile startup reads this file",
+        )
+    for rel in (
+        "state.db", "state.db-shm", "state.db-wal",
+        "response_store.db", "response_store.db-shm", "response_store.db-wal",
+        "processes.json",
+    ):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "worker runtime state must be mutable by worker",
+        )
+
+    for rel in ("logs", "sessions", "home", "memories", "cron"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK | os.X_OK,
+            "read/write/traverse",
+            "worker writes runtime data here",
+        )
+    for rel in ("skills",):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.X_OK,
+            "read/traverse",
+            "worker loads profile skills here",
+        )
+    for rel in ("logs/agent.log", "logs/errors.log", "logs/gateway.log", "logs/gui.log"):
+        _require_existing(
+            profile_dir / rel,
+            os.R_OK | os.W_OK,
+            "read/write",
+            "logging setup appends to this file",
+        )
+
+    # Skills are executable/profile material, not cache. Catch root-owned 0600
+    # skill files before a worker dies deep in prompt construction. Bound the
+    # report so a damaged profile cannot flood task history.
+    skills_dir = profile_dir / "skills"
+    if len(findings) < max_findings and skills_dir.is_dir() and os.access(skills_dir, os.R_OK | os.X_OK):
+        try:
+            for path in skills_dir.rglob("*"):
+                if len(findings) >= max_findings:
+                    break
+                try:
+                    is_dir = path.is_dir()
+                    is_file = path.is_file()
+                except OSError:
+                    _add(path, "metadata access", "profile skill path cannot be inspected")
+                    continue
+                if is_dir and not os.access(path, os.R_OK | os.X_OK):
+                    _add(path, "read/traverse", "profile skill directory must be traversable")
+                elif is_file and not os.access(path, os.R_OK):
+                    _add(path, "read", "profile skill file must be readable")
+        except OSError as exc:
+            _add(skills_dir, "recursive scan", f"profile skills scan failed: {type(exc).__name__}")
+
+    if not findings:
+        return None
+    suffix = "" if len(findings) < max_findings else "; additional paths omitted"
+    return (
+        f"kanban worker profile preflight failed for {profile_arg!r} at {profile_dir}: "
+        f"{len(findings)} inaccessible critical path(s) for uid={_effective_id('uid')} "
+        f"gid={_effective_id('gid')}. Refusing to spawn a worker that would fail after "
+        f"claim. Repair only the listed Hermes-owned profile paths; do not broad-chown "
+        f"unclassified caches. Details: " + "; ".join(findings) + suffix
+    )
+
+
 _retagged_workspace_roots: set[str] = set()
 
 
@@ -9014,6 +9910,12 @@ def _default_spawn(
         # This only happens in test fixtures where the isolated
         # HERMES_HOME never had profiles created.
         pass
+    profile_preflight = _worker_profile_preflight_error(
+        profile_arg,
+        env.get("HERMES_HOME") or "",
+    )
+    if profile_preflight is not None:
+        raise RuntimeError(profile_preflight)
     if task.tenant:
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
@@ -9149,8 +10051,10 @@ def _default_spawn(
     rotate_bytes, backup_count = worker_log_rotation_config()
     _rotate_worker_log(log_path, rotate_bytes, backup_count)
 
-    # Use 'a' so a re-run on unblock appends rather than overwrites.
-    log_f = open(log_path, "ab")
+    # Use append so a re-run on unblock appends rather than overwrites.  The
+    # helper also fixes the s6/root-dispatcher ownership edge case for this
+    # exact task log without broadening permissions.
+    log_f = _open_worker_log_for_append(log_path)
     try:
         proc = subprocess.Popen(  # noqa: S603 -- argv is a fixed list built above
             cmd,
