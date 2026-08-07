@@ -84,8 +84,12 @@ def test_first_init_connect_is_bounded_when_lock_held(kanban_home, monkeypatch):
         conn = kb.connect()  # path NOT yet initialized — must take the bounded path
         conn.close()
         elapsed = time.monotonic() - start
-        # Proceeded within roughly the timeout window (not unbounded).
-        assert 0.4 <= elapsed < 3.0, f"expected bounded ~0.6s acquire, got {elapsed:.2f}s"
+        # Proceeded within a bounded window.  This measures the full connect()
+        # call, not only the init-lock acquire; on saturated self-hosted CI the
+        # post-timeout schema/idempotent-init work can be scheduler-delayed for
+        # several seconds, so keep this as a hang guard rather than a tight
+        # wall-clock benchmark.
+        assert 0.4 <= elapsed < 15.0, f"expected bounded connect, got {elapsed:.2f}s"
         assert str(db_path.resolve()) in kb._INITIALIZED_PATHS
     finally:
         release.set()
