@@ -452,7 +452,7 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
             self, messages, *_args, commit_fence=None, **_kwargs
         ):
             worker_started.set()
-            assert release_worker.wait(timeout=2)
+            release_worker.wait()
             if commit_fence is not None and not commit_fence.begin_commit():
                 return (messages, None)
             try:
@@ -537,16 +537,15 @@ async def test_session_hygiene_timeout_continues_to_agent_and_sets_cooldown(monk
         message_id="1",
     )
 
-    started = time.monotonic()
-    result = await runner._handle_message(event)
-    elapsed = time.monotonic() - started
+    # This is a behavior assertion, not a runner-speed assertion: the handler
+    # must return before the stuck compression worker is released.  A small
+    # wall-clock latency bound flakes on saturated CI shards when the event loop
+    # itself is starved, while this still fails if the handler waits for the
+    # worker instead of timing out and deferring cleanup.
+    result = await asyncio.wait_for(runner._handle_message(event), timeout=30)
 
     assert result == "ok"
-    # Loose wall-clock bound per flake policy: this asserts the handler did
-    # NOT block on the hygiene-compression timeout path (which would take
-    # multiple seconds), not a precise latency. 0.15s missed by ~1-8ms on
-    # busy CI shards twice on 2026-07-23.
-    assert elapsed < 2.0
+    assert not release_worker.is_set()
     assert worker_started.is_set()
     assert runner._run_agent.await_count == 1
     # Cooldown must be persisted to the state DB (survives restart, #74136),
