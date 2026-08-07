@@ -53,6 +53,34 @@ and push notification configs (inline or via
 memory — and the reply is returned over A2A. Completed tasks stay queryable
 via `tasks/get`.
 
+### Served profile routes
+
+The root URL (`/`) always serves the current gateway profile. You can also
+serve additional local Hermes profiles at URL prefixes, using the same shape as
+`a2a_served_agents`:
+
+```yaml
+a2a_served_agents:
+  work: { profile: work, path: work, capabilities: [code] }
+  research: { profile: research, path: research, capabilities: [web, research] }
+  infra: { profile: infra, path: infra, capabilities: [terminal] }
+```
+
+Container deployments can keep that routing in source control instead of
+mutating live `config.yaml` by setting `A2A_SERVED_AGENTS_FILE` to a regular
+UTF-8 JSON file containing the same dict/list shape. Explicit config wins:
+`platforms.a2a.extra.agents` / `served_agents`, then `a2a_served_agents` /
+`a2a.served_agents`, then `A2A_SERVED_AGENTS_FILE`. Invalid, missing,
+oversized, malformed, or unsafe file entries warn and fail closed to the
+root/default agent only.
+
+For non-local served profiles, `configuration.returnImmediately: true` returns
+a queryable `TASK_STATE_WORKING` task promptly, then completes the same task
+record when the profile reply arrives. Without it, served-profile calls remain
+synchronous. Replies starting with `[INPUT_REQUIRED]` or `[AUTH_REQUIRED]` map
+to `TASK_STATE_INPUT_REQUIRED` or `TASK_STATE_AUTH_REQUIRED` with the marker
+stripped from the peer-visible message.
+
 ## Security
 
 - **No token ⇒ localhost only.** The server binds `127.0.0.1` and refuses to
@@ -60,6 +88,10 @@ via `tasks/get`.
 - **Per-peer tokens**: `A2A_PEER_TOKENS="alice:tok1,bob:tok2"` gives each
   remote agent its own credential; that authenticated name (never anything
   in the request body) drives rate limiting, trust, and audit.
+- **File-backed secrets**: set `A2A_PEER_TOKENS_FILE`,
+  `A2A_BEARER_TOKEN_FILE`, or `A2A_PUSH_SECRET_FILE` to regular one-line
+  secret files when mounting production credentials. Do not set the inline env
+  var and its `_FILE` partner together; Hermes fails closed instead of guessing.
 - Inbound text — including `/`-prefixed text — is run through
   prompt-injection filters and framed as untrusted peer input; remote peers
   cannot invoke operator slash commands.
@@ -74,7 +106,9 @@ via `tasks/get`.
 | Var | Default | Meaning |
 |---|---|---|
 | `A2A_PEER_TOKENS` | _(unset)_ | Per-peer credentials `name:token,…` (preferred). |
+| `A2A_PEER_TOKENS_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PEER_TOKENS`; mutually exclusive with inline. |
 | `A2A_BEARER_TOKEN` | _(unset)_ | Shared token; identity falls back to caller IP. |
+| `A2A_BEARER_TOKEN_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_BEARER_TOKEN`; mutually exclusive with inline. |
 | `A2A_HOST` | `127.0.0.1` | Bind host. Only widens with a token set. |
 | `A2A_PORT` | `9900` | Inbound port. |
 | `A2A_AGENT_NAME` | hostname-derived | Name on the Agent Card. |
@@ -85,6 +119,17 @@ via `tasks/get`.
 | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20). |
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply. |
 | `A2A_PUSH_SECRET` | bearer token | HMAC secret for push signing. |
+| `A2A_PUSH_SECRET_FILE` | _(unset)_ | Path to a regular one-line file containing `A2A_PUSH_SECRET`; mutually exclusive with inline. Falls back to bearer token/file when unset. |
+| `A2A_SERVED_AGENTS_FILE` | _(unset)_ | Path to a regular UTF-8 JSON file containing served-agent routes; used only when no explicit served-agent config exists. |
 | `A2A_ADVERTISED_TOOLSETS` | all registered | Restrict skills on the Agent Card. |
+
+Secret files must be UTF-8 regular files, no larger than 64 KiB, with exactly
+one logical line. One trailing newline from Docker/Kubernetes secret mounts is
+ignored; internal newlines, missing/unreadable files, directories, oversized
+files, and inline+file ambiguity reject auth and keep remote bind closed.
+
+`A2A_SERVED_AGENTS_FILE` is not a secret file, but it has the same 64 KiB
+regular-file and UTF-8 bounds and must contain JSON. It is deliberately ignored
+when explicit served-agent config is present.
 
 See `DESIGN.md` for architecture and the requirement-tracing table.
