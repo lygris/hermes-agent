@@ -113,6 +113,11 @@ export class RealSessionBuilder {
     const runtimeId = requireString(created, 'session_id')
     const sessionId = requireString(created, 'stored_session_id')
 
+    const title = spec.title.trim()
+    if (title) {
+      await this.request('session.title', { session_id: runtimeId, title })
+    }
+
     for (const turn of spec.turns) {
       const { images = [], text } = typeof turn === 'string' ? { text: turn } : turn
 
@@ -129,11 +134,6 @@ export class RealSessionBuilder {
       if (status !== 'complete') {
         throw new Error(`real session turn failed with status ${status ?? 'unknown'}: ${JSON.stringify(frame.params?.payload)}`)
       }
-    }
-
-    const title = spec.title.trim()
-    if (title) {
-      await this.request('session.title', { session_id: runtimeId, title })
     }
 
     await this.request('session.close', { session_id: runtimeId })
