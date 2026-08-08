@@ -55,11 +55,13 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   which fulfils the pending per-**task** `Future` the HTTP request is blocked
   on (per-context FIFO, so concurrent same-context requests can't cross-talk);
   `on_processing_complete` resolves failures/cancellations promptly.
-- **Task store:** every task (including terminal ones, bounded to the last
-  500) stays queryable via `tasks/get` / `tasks/list`, and `tasks/subscribe`
-  reattaches to a running task's stream via store watchers. A watchdog fails
-  orphaned tasks after 5 minutes (idempotent transitions — no double
-  counting in metrics).
+- **Task store:** every task is persisted in SQLite at
+  `A2A_TASK_STORE_PATH` or `$HERMES_HOME/a2a_tasks.sqlite3` (never the process
+  cwd). Submitted, working, attention-required, and terminal tasks survive
+  restarts; terminal tasks remain bounded to the newest 500 and queryable via
+  `tasks/get` / `tasks/list`. `tasks/subscribe` reattaches to live in-process
+  watchers, and a watchdog fails only orphanable submitted/working tasks after
+  5 minutes (idempotent transitions — no double counting in metrics).
 - **terminal markers:** the platform hint tells the agent to start a reply with
   `[INPUT_REQUIRED]` when it needs clarification, or `[AUTH_REQUIRED]` when the
   peer must authenticate/grant access. The adapter strips the marker and maps
@@ -82,7 +84,9 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   (returns `configId` + `createdAt`). On terminal transition the callback
   receives a v1.0 `StreamResponse` (`statusUpdate`) payload, HMAC-SHA256
   signed (`X-A2A-Signature`, secret `A2A_PUSH_SECRET` falling back to the
-  bearer token), with SSRF-guarded callback URLs.
+  bearer token), with SSRF-guarded callback URLs. Push configs are consumed only
+  after a successful 2xx delivery, so transport/HTTP/signature failures retain
+  the config for bounded retry/recovery.
 
 ## v1.0 wire format notes
 - Task states / roles are SCREAMING_SNAKE_CASE (TASK_STATE_*, ROLE_*).
@@ -132,6 +136,12 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   bearer tokens, emails) scrubbed before anything leaves.
 - **Rate limiting:** sliding window per authenticated identity
   (`A2A_RATE_LIMIT`/min).
+- **Push callback SSRF:** literal IPs and DNS-resolved hostnames that land on
+  non-global ranges (loopback, link-local, private, reserved, metadata-adjacent,
+  etc.) are blocked. `A2A_ALLOWED_PRIVATE_CALLBACK_URLS` is an exact-URL
+  allowlist for source-owned internal callbacks such as
+  `http://codex-runner:9910/a2a/callback`; it is deliberately not a general
+  private-network allow switch.
 - **Anti-loop:** per-context turn cap (`A2A_MAX_PINGPONG_TURNS`, default 5,
   hard max 20) rejects (v1.0 `TASK_STATE_REJECTED`) runaway agent↔agent
   ping-pong; `tasks/cancel` resets the counter for the task's context.

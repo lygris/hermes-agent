@@ -58,6 +58,14 @@ optional_env:
     description: "Path to a regular UTF-8 JSON file containing served-agent profile routes. Used only when platforms.a2a.extra.agents / served_agents and config a2a_served_agents / a2a.served_agents are unset. Invalid files fail closed to the root/default agent."
     prompt: "A2A served-agent routes JSON file path (or empty)"
     password: false
+  - name: A2A_TASK_STORE_PATH
+    description: "SQLite file path for durable A2A task storage. Defaults to $HERMES_HOME/a2a_tasks.sqlite3, not the process working directory."
+    prompt: "A2A task store SQLite path (or empty for Hermes-home default)"
+    password: false
+  - name: A2A_ALLOWED_PRIVATE_CALLBACK_URLS
+    description: "Comma-separated exact private callback URLs allowed to bypass SSRF private-address blocking. Use only for source-owned internal endpoints; this is not a general private-network allow switch."
+    prompt: "Exact private A2A callback allowlist (or empty)"
+    password: false
   - name: A2A_HOST
     description: "Inbound bind host. Defaults to 127.0.0.1; only widens to 0.0.0.0 when a bearer token is set AND you opt in here."
     prompt: "A2A bind host (default 127.0.0.1)"

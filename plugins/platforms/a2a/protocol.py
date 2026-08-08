@@ -23,14 +23,16 @@ from __future__ import annotations
 import json
 import copy
 import os
+import sqlite3
 import threading
 import time
 import uuid
 from collections import OrderedDict, defaultdict, deque
 from concurrent.futures import Future
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, List, Optional
 
 PROTOCOL_VERSION = "1.0"
 
@@ -398,13 +400,14 @@ def build_task(
     timestamp-format example mentions them but they are not in the proto.
     """
     now = now_iso()
+    status: dict[str, Any] = {"state": state, "timestamp": now}
     task: dict[str, Any] = {
         "id": task_id,
         "contextId": context_id,
-        "status": {"state": state, "timestamp": now},
+        "status": status,
     }
     if agent_text:
-        task["status"]["message"] = text_message(ROLE_AGENT, agent_text, context_id)
+        status["message"] = text_message(ROLE_AGENT, agent_text, context_id)
         if state == STATE_COMPLETED:
             task["artifacts"] = [{
                 "artifactId": uuid.uuid4().hex,
@@ -592,7 +595,7 @@ metrics = Metrics()
 # --------------------------------------------------------------------------
 
 class TaskStore:
-    """In-memory store of A2A tasks, kept after completion for tasks/get.
+    """SQLite-backed store of A2A tasks, kept after completion for tasks/get.
 
     Records carry the routed agent slug and tenant. All read/write helpers accept
     optional scope values and return not-found when the task exists but is not
@@ -600,11 +603,307 @@ class TaskStore:
     """
 
     _MAX_TERMINAL = 500
+    _SCHEMA_VERSION = 2
+    _PUSH_MAX_ATTEMPTS = 5
+    _PUSH_CLAIM_TTL = 90.0
+    _LEASE_TTL = 90
 
-    def __init__(self) -> None:
-        self._tasks: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
-        self._watchers: dict[str, list[Future]] = {}
-        self._lock = threading.Lock()
+    def __init__(self, path: str | Path | None = None) -> None:
+        self._tasks: "OrderedDict[tuple[str, str, str, str], dict[str, Any]]" = OrderedDict()
+        self._watchers: dict[tuple[str, str, str, str], list[Future]] = {}
+        self._lock = threading.RLock()
+        self._db_path = Path(path) if path is not None else self._default_db_path()
+        self._init_db()
+        self._load_tasks()
+
+    @staticmethod
+    def _default_db_path() -> Path:
+        configured = os.getenv("A2A_TASK_STORE_PATH", "").strip()
+        if configured:
+            return Path(os.path.expanduser(configured))
+        try:
+            from hermes_constants import get_hermes_home
+            base = Path(get_hermes_home())
+        except Exception:
+            base = Path(os.path.expanduser("~/.hermes"))
+        return base / "a2a_tasks.sqlite3"
+
+    def _connect(self) -> sqlite3.Connection:
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        con = sqlite3.connect(self._db_path, timeout=30)
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("PRAGMA synchronous=NORMAL")
+        con.row_factory = sqlite3.Row
+        return con
+
+    def _init_db(self) -> None:
+        with self._connect() as con:
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS a2a_tasks (
+                    task_id TEXT NOT NULL,
+                    context_id TEXT NOT NULL,
+                    peer TEXT NOT NULL DEFAULT '',
+                    agent_slug TEXT NOT NULL DEFAULT '',
+                    tenant TEXT NOT NULL DEFAULT '',
+                    state TEXT NOT NULL,
+                    reply TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    created_iso TEXT NOT NULL DEFAULT '',
+                    completed_at REAL,
+                    push_url TEXT NOT NULL DEFAULT '',
+                    push_peer TEXT NOT NULL DEFAULT '',
+                    push_config_id TEXT NOT NULL DEFAULT '',
+                    push_config_version INTEGER NOT NULL DEFAULT 0,
+                    lease_owner TEXT NOT NULL DEFAULT '',
+                    lease_generation INTEGER NOT NULL DEFAULT 0,
+                    lease_heartbeat_at REAL,
+                    lease_deadline REAL,
+                    PRIMARY KEY (task_id, agent_slug, tenant, peer)
+                )
+                """
+            )
+            self._migrate_primary_key_if_needed(con)
+            columns = {row[1] for row in con.execute("PRAGMA table_info(a2a_tasks)")}
+            migrations = {
+                "peer": "ALTER TABLE a2a_tasks ADD COLUMN peer TEXT NOT NULL DEFAULT ''",
+                "agent_slug": "ALTER TABLE a2a_tasks ADD COLUMN agent_slug TEXT NOT NULL DEFAULT ''",
+                "tenant": "ALTER TABLE a2a_tasks ADD COLUMN tenant TEXT NOT NULL DEFAULT ''",
+                "reply": "ALTER TABLE a2a_tasks ADD COLUMN reply TEXT NOT NULL DEFAULT ''",
+                "created_iso": "ALTER TABLE a2a_tasks ADD COLUMN created_iso TEXT NOT NULL DEFAULT ''",
+                "completed_at": "ALTER TABLE a2a_tasks ADD COLUMN completed_at REAL",
+                "push_url": "ALTER TABLE a2a_tasks ADD COLUMN push_url TEXT NOT NULL DEFAULT ''",
+                "push_peer": "ALTER TABLE a2a_tasks ADD COLUMN push_peer TEXT NOT NULL DEFAULT ''",
+                "push_config_id": "ALTER TABLE a2a_tasks ADD COLUMN push_config_id TEXT NOT NULL DEFAULT ''",
+                "push_config_version": "ALTER TABLE a2a_tasks ADD COLUMN push_config_version INTEGER NOT NULL DEFAULT 0",
+                "lease_owner": "ALTER TABLE a2a_tasks ADD COLUMN lease_owner TEXT NOT NULL DEFAULT ''",
+                "lease_generation": "ALTER TABLE a2a_tasks ADD COLUMN lease_generation INTEGER NOT NULL DEFAULT 0",
+                "lease_heartbeat_at": "ALTER TABLE a2a_tasks ADD COLUMN lease_heartbeat_at REAL",
+                "lease_deadline": "ALTER TABLE a2a_tasks ADD COLUMN lease_deadline REAL",
+            }
+            for name, sql in migrations.items():
+                if name not in columns:
+                    con.execute(sql)
+            con.execute(
+                """
+                CREATE TABLE IF NOT EXISTS a2a_push_outbox (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    context_id TEXT NOT NULL,
+                    peer TEXT NOT NULL DEFAULT '',
+                    agent_slug TEXT NOT NULL DEFAULT '',
+                    tenant TEXT NOT NULL DEFAULT '',
+                    config_id TEXT NOT NULL,
+                    config_url TEXT NOT NULL,
+                    config_version INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    delivery_state TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    next_attempt_at REAL NOT NULL,
+                    last_attempt_at REAL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    push_peer TEXT NOT NULL DEFAULT '',
+                    claim_owner TEXT NOT NULL DEFAULT '',
+                    claim_deadline REAL,
+                    UNIQUE(task_id, agent_slug, tenant, peer, config_id, config_version)
+                )
+                """
+            )
+            outbox_columns = {row[1] for row in con.execute("PRAGMA table_info(a2a_push_outbox)")}
+            outbox_migrations = {
+                "push_peer": "ALTER TABLE a2a_push_outbox ADD COLUMN push_peer TEXT NOT NULL DEFAULT ''",
+                "claim_owner": "ALTER TABLE a2a_push_outbox ADD COLUMN claim_owner TEXT NOT NULL DEFAULT ''",
+                "claim_deadline": "ALTER TABLE a2a_push_outbox ADD COLUMN claim_deadline REAL",
+            }
+            for name, sql in outbox_migrations.items():
+                if name not in outbox_columns:
+                    con.execute(sql)
+            con.executescript(
+                """
+                CREATE INDEX IF NOT EXISTS idx_a2a_tasks_scope
+                    ON a2a_tasks(agent_slug, tenant, peer);
+                CREATE INDEX IF NOT EXISTS idx_a2a_tasks_context
+                    ON a2a_tasks(context_id);
+                CREATE INDEX IF NOT EXISTS idx_a2a_tasks_state_created
+                    ON a2a_tasks(state, created_at);
+                CREATE INDEX IF NOT EXISTS idx_a2a_tasks_lease_deadline
+                    ON a2a_tasks(state, lease_deadline);
+                CREATE INDEX IF NOT EXISTS idx_a2a_push_outbox_due
+                    ON a2a_push_outbox(delivery_state, next_attempt_at, attempts);
+                CREATE INDEX IF NOT EXISTS idx_a2a_push_outbox_claim
+                    ON a2a_push_outbox(delivery_state, claim_deadline);
+                PRAGMA user_version = 2;
+                """
+            )
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> dict[str, Any]:
+        rec = dict(row)
+        if rec.get("completed_at") is None:
+            rec.pop("completed_at", None)
+        if rec.get("lease_heartbeat_at") is None:
+            rec.pop("lease_heartbeat_at", None)
+        if rec.get("lease_deadline") is None:
+            rec.pop("lease_deadline", None)
+        return rec
+
+    @staticmethod
+    def _storage_key(task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> tuple[str, str, str, str]:
+        return (task_id, agent_slug or "", tenant or "", peer or "")
+
+    @classmethod
+    def _storage_key_from_record(cls, rec: dict[str, Any]) -> tuple[str, str, str, str]:
+        return cls._storage_key(
+            str(rec.get("task_id") or ""),
+            str(rec.get("agent_slug") or ""),
+            str(rec.get("tenant") or ""),
+            str(rec.get("peer") or ""),
+        )
+
+    def _migrate_primary_key_if_needed(self, con: sqlite3.Connection) -> None:
+        cols = con.execute("PRAGMA table_info(a2a_tasks)").fetchall()
+        pk_cols = [row[1] for row in sorted((row for row in cols if row[5]), key=lambda row: row[5])]
+        if pk_cols == ["task_id", "agent_slug", "tenant", "peer"]:
+            return
+        con.execute("ALTER TABLE a2a_tasks RENAME TO a2a_tasks_legacy")
+        con.execute(
+            """
+            CREATE TABLE a2a_tasks (
+                task_id TEXT NOT NULL,
+                context_id TEXT NOT NULL,
+                peer TEXT NOT NULL DEFAULT '',
+                agent_slug TEXT NOT NULL DEFAULT '',
+                tenant TEXT NOT NULL DEFAULT '',
+                state TEXT NOT NULL,
+                reply TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                created_iso TEXT NOT NULL DEFAULT '',
+                completed_at REAL,
+                push_url TEXT NOT NULL DEFAULT '',
+                push_peer TEXT NOT NULL DEFAULT '',
+                push_config_id TEXT NOT NULL DEFAULT '',
+                push_config_version INTEGER NOT NULL DEFAULT 0,
+                lease_owner TEXT NOT NULL DEFAULT '',
+                lease_generation INTEGER NOT NULL DEFAULT 0,
+                lease_heartbeat_at REAL,
+                lease_deadline REAL,
+                PRIMARY KEY (task_id, agent_slug, tenant, peer)
+            )
+            """
+        )
+        legacy_cols = {row[1] for row in con.execute("PRAGMA table_info(a2a_tasks_legacy)")}
+        select_expr = ", ".join(
+            name if name in legacy_cols else default
+            for name, default in (
+                ("task_id", "''"),
+                ("context_id", "''"),
+                ("peer", "''"),
+                ("agent_slug", "''"),
+                ("tenant", "''"),
+                ("state", f"'{STATE_SUBMITTED}'"),
+                ("reply", "''"),
+                ("created_at", "0"),
+                ("created_iso", "''"),
+                ("completed_at", "NULL"),
+                ("push_url", "''"),
+                ("push_peer", "''"),
+                ("push_config_id", "''"),
+                ("push_config_version", "0"),
+                ("lease_owner", "''"),
+                ("lease_generation", "0"),
+                ("lease_heartbeat_at", "NULL"),
+                ("lease_deadline", "NULL"),
+            )
+        )
+        con.execute(
+            "INSERT OR REPLACE INTO a2a_tasks "
+            "(task_id, context_id, peer, agent_slug, tenant, state, reply, created_at, created_iso, "
+            "completed_at, push_url, push_peer, push_config_id, push_config_version, lease_owner, lease_generation, "
+            "lease_heartbeat_at, lease_deadline) "
+            f"SELECT {select_expr} FROM a2a_tasks_legacy"
+        )
+        con.execute("DROP TABLE a2a_tasks_legacy")
+
+    def _load_tasks(self) -> None:
+        with self._connect() as con:
+            rows = con.execute(
+                "SELECT task_id, context_id, peer, agent_slug, tenant, state, reply, "
+                "created_at, created_iso, completed_at, push_url, push_peer, push_config_id, "
+                "push_config_version, lease_owner, lease_generation, lease_heartbeat_at, lease_deadline "
+                "FROM a2a_tasks ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+        with self._lock:
+            self._tasks = OrderedDict()
+            for row in rows:
+                rec = self._row_to_record(row)
+                self._tasks[self._storage_key_from_record(rec)] = rec
+            self._trim_locked()
+
+    def _persist_task_in_conn(self, con: sqlite3.Connection, rec: dict[str, Any]) -> None:
+        con.execute(
+            """
+            INSERT INTO a2a_tasks (
+                task_id, context_id, peer, agent_slug, tenant, state, reply,
+                created_at, created_iso, completed_at, push_url, push_peer, push_config_id,
+                push_config_version, lease_owner, lease_generation, lease_heartbeat_at, lease_deadline
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(task_id, agent_slug, tenant, peer) DO UPDATE SET
+                context_id=excluded.context_id,
+                peer=excluded.peer,
+                agent_slug=excluded.agent_slug,
+                tenant=excluded.tenant,
+                state=excluded.state,
+                reply=excluded.reply,
+                created_at=excluded.created_at,
+                created_iso=excluded.created_iso,
+                completed_at=excluded.completed_at,
+                push_url=excluded.push_url,
+                push_peer=excluded.push_peer,
+                push_config_id=excluded.push_config_id,
+                push_config_version=excluded.push_config_version,
+                lease_owner=excluded.lease_owner,
+                lease_generation=excluded.lease_generation,
+                lease_heartbeat_at=excluded.lease_heartbeat_at,
+                lease_deadline=excluded.lease_deadline
+            """,
+            (
+                rec.get("task_id", ""),
+                rec.get("context_id", ""),
+                rec.get("peer", ""),
+                rec.get("agent_slug", ""),
+                rec.get("tenant", ""),
+                rec.get("state", ""),
+                rec.get("reply", ""),
+                float(rec.get("created_at") or time.time()),
+                rec.get("created_iso", ""),
+                rec.get("completed_at"),
+                rec.get("push_url", ""),
+                rec.get("push_peer", ""),
+                rec.get("push_config_id", ""),
+                int(rec.get("push_config_version") or 0),
+                rec.get("lease_owner", ""),
+                int(rec.get("lease_generation") or 0),
+                rec.get("lease_heartbeat_at"),
+                rec.get("lease_deadline"),
+            ),
+        )
+
+    def _persist_task_locked(self, rec: dict[str, Any]) -> None:
+        with self._connect() as con:
+            self._persist_task_in_conn(con, rec)
+
+    def _delete_task_locked(self, rec: dict[str, Any]) -> None:
+        with self._connect() as con:
+            con.execute(
+                "DELETE FROM a2a_tasks WHERE task_id = ? AND agent_slug = ? AND tenant = ? AND peer = ?",
+                self._storage_key_from_record(rec),
+            )
+            con.execute(
+                "DELETE FROM a2a_push_outbox WHERE task_id = ? AND agent_slug = ? AND tenant = ? AND peer = ?",
+                self._storage_key_from_record(rec),
+            )
 
     @staticmethod
     def _in_scope(rec: dict, agent_slug: str = "", tenant: str = "", peer: str = "") -> bool:
@@ -627,10 +926,20 @@ class TaskStore:
         return "" if value == ROOT_SCOPE_SENTINEL else (value or "")
 
     def _get_scoped(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
-        rec = self._tasks.get(task_id)
-        if not rec or not self._in_scope(rec, agent_slug, tenant, peer):
-            return None
-        return rec
+        if agent_slug or tenant or peer:
+            key = self._storage_key(
+                task_id,
+                self._stored_scope_value(agent_slug),
+                self._stored_scope_value(tenant),
+                peer,
+            )
+            rec = self._tasks.get(key)
+            if rec and self._in_scope(rec, agent_slug, tenant, peer):
+                return rec
+        for rec in reversed(self._tasks.values()):
+            if rec.get("task_id") == task_id and self._in_scope(rec, agent_slug, tenant, peer):
+                return rec
+        return None
 
     def create(self, task_id: str, context_id: str, peer: str,
                agent_slug: str = "", tenant: str = "") -> dict:
@@ -645,31 +954,203 @@ class TaskStore:
             "created_at": time.time(),
             "created_iso": now_iso(),
             "push_url": "",
+            "push_peer": "",
             "push_config_id": "",
+            "push_config_version": 0,
+            "lease_owner": "",
+            "lease_generation": 0,
         }
         with self._lock:
-            self._tasks[task_id] = rec
+            self._tasks[self._storage_key_from_record(rec)] = rec
+            self._persist_task_locked(rec)
         return dict(rec)
 
     def set_state(self, task_id: str, state: str) -> None:
         with self._lock:
-            rec = self._tasks.get(task_id)
+            rec = self._get_scoped(task_id)
             if rec and rec["state"] not in TERMINAL_STATES:
                 rec["state"] = state
                 if state in ORPHANABLE_STATES:
                     rec["created_at"] = time.time()
                     rec["reply"] = ""
                     rec.pop("completed_at", None)
+                if state not in ORPHANABLE_STATES:
+                    self._clear_lease_locked(rec)
+                self._persist_task_locked(rec)
+
+    @staticmethod
+    def _clear_lease_locked(rec: dict[str, Any]) -> None:
+        rec["lease_owner"] = ""
+        rec["lease_generation"] = 0
+        rec.pop("lease_heartbeat_at", None)
+        rec.pop("lease_deadline", None)
+
+    def acquire_lease(
+        self,
+        task_id: str,
+        owner: str,
+        ttl_seconds: int | None = None,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> Optional[dict]:
+        """Attach a renewable live-worker lease to a submitted/working task."""
+        owner = str(owner or "").strip()
+        ttl = self._LEASE_TTL if ttl_seconds is None else max(1, int(ttl_seconds or 1))
+        if not owner:
+            return None
+        with self._lock:
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec or rec["state"] not in ORPHANABLE_STATES:
+                return None
+            now = time.time()
+            # A live worker owns side-effect admission until its lease expires.
+            # Replacing it here would let the previous generation pass a
+            # heartbeat CAS, lose ownership, and still launch external work in
+            # the interval before its next ownership check.
+            if (
+                rec.get("lease_owner")
+                and rec.get("lease_deadline") is not None
+                and float(rec.get("lease_deadline") or 0) > now
+            ):
+                return None
+            rec["lease_owner"] = owner
+            rec["lease_generation"] = int(rec.get("lease_generation") or 0) + 1
+            rec["lease_heartbeat_at"] = now
+            rec["lease_deadline"] = now + ttl
+            self._persist_task_locked(rec)
+            return {
+                "task_id": rec["task_id"],
+                "owner": owner,
+                "generation": rec["lease_generation"],
+                "heartbeat_at": rec["lease_heartbeat_at"],
+                "deadline": rec["lease_deadline"],
+            }
+
+    @contextmanager
+    def lease_admission(
+        self,
+        task_id: str,
+        owner: str,
+        generation: int,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> Iterator[bool]:
+        """Atomically validate a live lease while admitting external work.
+
+        The task lock remains held through the caller's admission boundary, so
+        a replacement generation cannot be installed between validation and a
+        subprocess launch. The caller must keep the guarded block short.
+        """
+        with self._lock:
+            rec = self._get_live_lease_locked(
+                task_id,
+                owner,
+                generation,
+                agent_slug,
+                tenant,
+                peer,
+            )
+            admitted = bool(
+                rec
+                and rec.get("lease_deadline") is not None
+                and float(rec.get("lease_deadline") or 0) > time.time()
+            )
+            yield admitted
+
+    def _get_live_lease_locked(
+        self,
+        task_id: str,
+        owner: str,
+        generation: int,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> Optional[dict]:
+        rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+        if not rec or rec["state"] not in ORPHANABLE_STATES:
+            return None
+        if rec.get("lease_owner") != owner or int(rec.get("lease_generation") or 0) != int(generation):
+            return None
+        return rec
+
+    def heartbeat_lease(
+        self,
+        task_id: str,
+        owner: str,
+        generation: int,
+        ttl_seconds: int | None = None,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> bool:
+        """Refresh a lease only when owner and generation still match."""
+        ttl = self._LEASE_TTL if ttl_seconds is None else max(1, int(ttl_seconds or 1))
+        with self._lock:
+            rec = self._get_live_lease_locked(task_id, owner, generation, agent_slug, tenant, peer)
+            if not rec:
+                return False
+            now = time.time()
+            rec["lease_heartbeat_at"] = now
+            rec["lease_deadline"] = now + ttl
+            self._persist_task_locked(rec)
+            return True
+
+    def complete_with_lease(
+        self,
+        task_id: str,
+        owner: str,
+        generation: int,
+        state: str,
+        reply: str,
+        payload: dict,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> tuple[Optional[dict], Optional[dict]]:
+        """Complete only when the caller still owns the live lease generation."""
+        watchers: list[Future] = []
+        out: Optional[dict] = None
+        outbox: Optional[dict] = None
+        with self._lock:
+            rec = self._get_live_lease_locked(task_id, owner, generation, agent_slug, tenant, peer)
+            if not rec:
+                return None, None
+            out, watchers, outbox = self._complete_record_locked_with_outbox(
+                rec,
+                state,
+                reply,
+                payload=payload,
+            )
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result((state, reply))
+        return out, outbox
 
     def set_push_config(self, task_id: str, url: str,
-                        agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
+                        agent_slug: str = "", tenant: str = "", peer: str = "",
+                        push_peer: str = "") -> Optional[dict]:
         """Attach a push notification config; returns the stored config or None."""
         with self._lock:
             rec = self._get_scoped(task_id, agent_slug, tenant, peer)
             if not rec:
                 return None
+            old_config_id = rec.get("push_config_id") or ""
+            old_version = int(rec.get("push_config_version") or 0)
             rec["push_url"] = url
+            rec["push_peer"] = push_peer or peer
             rec["push_config_id"] = "cfg-" + uuid.uuid4().hex[:12]
+            rec["push_config_version"] = old_version + 1
+            with self._connect() as con:
+                self._persist_task_in_conn(con, rec)
+                if old_config_id:
+                    self._supersede_outbox_config_in_conn(
+                        con,
+                        rec,
+                        old_config_id,
+                        old_version,
+                    )
             return self._push_config_view(rec)
 
     @staticmethod
@@ -679,6 +1160,7 @@ class TaskStore:
             "configId": rec.get("push_config_id") or "",
             "taskId": rec["task_id"],
             "createdAt": rec.get("created_iso", ""),
+            "version": int(rec.get("push_config_version") or 0),
             "pushNotificationConfig": {"url": rec.get("push_url") or ""},
         }
 
@@ -692,7 +1174,7 @@ class TaskStore:
                 return None
             return self._push_config_view(rec)
 
-    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[list[dict]]:
+    def list_push_configs(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[List[dict]]:
         with self._lock:
             rec = self._get_scoped(task_id, agent_slug, tenant, peer)
             if not rec:
@@ -709,17 +1191,129 @@ class TaskStore:
                 return False
             if config_id and rec.get("push_config_id") != config_id:
                 return False
+            old_config_id = rec.get("push_config_id") or ""
+            old_version = int(rec.get("push_config_version") or 0)
             rec["push_url"] = ""
+            rec["push_peer"] = ""
             rec["push_config_id"] = ""
+            rec["push_config_version"] = old_version + 1
+            with self._connect() as con:
+                self._persist_task_in_conn(con, rec)
+                if old_config_id:
+                    self._supersede_outbox_config_in_conn(con, rec, old_config_id, old_version)
+            self._trim_locked()
             return True
 
     def pop_push_url(self, task_id: str) -> str:
         with self._lock:
-            rec = self._tasks.get(task_id)
+            rec = self._get_scoped(task_id)
             if not rec:
                 return ""
             url, rec["push_url"] = rec["push_url"], ""
+            rec["push_peer"] = ""
+            rec["push_config_id"] = ""
+            rec["push_config_version"] = int(rec.get("push_config_version") or 0) + 1
+            self._persist_task_locked(rec)
+            self._trim_locked()
             return url
+
+    def peek_push_url(self, task_id: str) -> str:
+        with self._lock:
+            rec = self._get_scoped(task_id)
+            return rec.get("push_url", "") if rec else ""
+
+    def peek_push_config(self, task_id: str) -> Optional[dict]:
+        with self._lock:
+            rec = self._get_scoped(task_id)
+            if not rec or not rec.get("push_url"):
+                return None
+            return self._push_config_from_record(rec)
+
+    @staticmethod
+    def _push_config_from_record(rec: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "task_id": rec["task_id"],
+            "context_id": rec["context_id"],
+            "peer": rec.get("peer", ""),
+            "push_peer": rec.get("push_peer", "") or rec.get("peer", ""),
+            "agent_slug": rec.get("agent_slug", ""),
+            "tenant": rec.get("tenant", ""),
+            "config_id": rec.get("push_config_id") or "",
+            "config_url": rec.get("push_url") or "",
+            "config_version": int(rec.get("push_config_version") or 0),
+        }
+
+    @staticmethod
+    def _terminal_push_payload(rec: dict[str, Any], state: str, reply: str = "") -> dict[str, Any]:
+        return status_update(
+            rec["task_id"],
+            rec["context_id"],
+            state,
+            (reply or "")[:2000],
+        )
+
+    def consume_push_config(
+        self,
+        task_id: str,
+        config_id: str = "",
+        config_url: str = "",
+        config_version: int | None = None,
+        con: sqlite3.Connection | None = None,
+    ) -> bool:
+        with self._lock:
+            rec = self._get_scoped(task_id)
+            if not rec or not rec.get("push_url"):
+                return False
+            if config_id and rec.get("push_config_id") != config_id:
+                return False
+            if config_url and rec.get("push_url") != config_url:
+                return False
+            if config_version is not None and int(rec.get("push_config_version") or 0) != int(config_version):
+                return False
+            old_config_id = rec.get("push_config_id") or ""
+            old_version = int(rec.get("push_config_version") or 0)
+            rec["push_url"] = ""
+            rec["push_peer"] = ""
+            rec["push_config_id"] = ""
+            rec["push_config_version"] = old_version + 1
+            if con is None:
+                with self._connect() as local_con:
+                    self._persist_task_in_conn(local_con, rec)
+                    if old_config_id:
+                        self._supersede_outbox_config_in_conn(local_con, rec, old_config_id, old_version)
+                self._trim_locked()
+            else:
+                self._persist_task_in_conn(con, rec)
+                if old_config_id:
+                    self._supersede_outbox_config_in_conn(con, rec, old_config_id, old_version)
+            return True
+
+    def _supersede_outbox_config_in_conn(
+        self,
+        con: sqlite3.Connection,
+        rec: dict[str, Any],
+        config_id: str,
+        config_version: int,
+    ) -> None:
+        con.execute(
+            """
+            UPDATE a2a_push_outbox
+            SET delivery_state = 'superseded', config_url = '', updated_at = ?,
+                claim_owner = '', claim_deadline = NULL
+            WHERE task_id = ? AND agent_slug = ? AND tenant = ? AND peer = ?
+              AND config_id = ? AND config_version = ?
+              AND delivery_state = 'pending'
+            """,
+            (
+                time.time(),
+                rec.get("task_id", ""),
+                rec.get("agent_slug", ""),
+                rec.get("tenant", ""),
+                rec.get("peer", ""),
+                config_id,
+                int(config_version or 0),
+            ),
+        )
 
     def get(self, task_id: str, agent_slug: str = "", tenant: str = "", peer: str = "") -> Optional[dict]:
         with self._lock:
@@ -728,19 +1322,319 @@ class TaskStore:
                 return None
             return dict(rec)
 
-    def complete(self, task_id: str, state: str, reply: str = "") -> Optional[dict]:
+    def create_push_outbox(self, task_id: str, payload: dict) -> Optional[dict]:
+        with self._lock:
+            cfg = self.peek_push_config(task_id)
+            if not cfg:
+                return None
+            with self._connect() as con:
+                return self._create_push_outbox_in_conn(con, cfg, payload)
+
+    def _create_push_outbox_in_conn(
+        self,
+        con: sqlite3.Connection,
+        cfg: dict[str, Any],
+        payload: dict,
+    ) -> Optional[dict]:
+        now = time.time()
+        payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+        con.execute(
+            """
+            INSERT OR IGNORE INTO a2a_push_outbox (
+                task_id, context_id, peer, agent_slug, tenant,
+                config_id, config_url, config_version, payload_json,
+                delivery_state, attempts, next_attempt_at, created_at, updated_at,
+                push_peer, claim_owner, claim_deadline
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?, '', NULL)
+            """,
+            (
+                cfg["task_id"], cfg["context_id"], cfg["peer"], cfg["agent_slug"], cfg["tenant"],
+                cfg["config_id"], cfg["config_url"], cfg["config_version"], payload_json,
+                now, now, now, cfg.get("push_peer") or cfg.get("peer", ""),
+            ),
+        )
+        row = con.execute(
+            """
+            SELECT * FROM a2a_push_outbox
+            WHERE task_id = ? AND agent_slug = ? AND tenant = ? AND peer = ?
+              AND config_id = ? AND config_version = ?
+            """,
+            (cfg["task_id"], cfg["agent_slug"], cfg["tenant"], cfg["peer"], cfg["config_id"], cfg["config_version"]),
+        ).fetchone()
+        return dict(row) if row else None
+
+    def due_push_outbox(self, now: float | None = None, limit: int = 20) -> list[dict]:
+        cutoff = time.time() if now is None else float(now)
+        limit = max(1, int(limit or 20))
+        claimed: list[dict] = []
+        owner = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
+        with self._connect() as con:
+            for _ in range(limit):
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute(
+                    """
+                    SELECT * FROM a2a_push_outbox
+                    WHERE delivery_state = 'pending'
+                      AND attempts < ?
+                      AND next_attempt_at <= ?
+                      AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
+                    ORDER BY next_attempt_at ASC, id ASC
+                    LIMIT 1
+                    """,
+                    (self._PUSH_MAX_ATTEMPTS, cutoff, cutoff),
+                ).fetchone()
+                if not row:
+                    con.commit()
+                    break
+                claim_deadline = cutoff + self._PUSH_CLAIM_TTL
+                cur = con.execute(
+                    """
+                    UPDATE a2a_push_outbox
+                    SET claim_owner = ?, claim_deadline = ?, updated_at = ?
+                    WHERE id = ?
+                      AND delivery_state = 'pending'
+                      AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
+                    """,
+                    (owner, claim_deadline, cutoff, int(row["id"]), cutoff),
+                )
+                con.commit()
+                if cur.rowcount != 1:
+                    continue
+                claimed_row = con.execute(
+                    "SELECT * FROM a2a_push_outbox WHERE id = ?",
+                    (int(row["id"]),),
+                ).fetchone()
+                if claimed_row:
+                    claimed.append(dict(claimed_row))
+        return claimed
+
+    def claim_next_push_outbox(self, now: float | None = None) -> Optional[dict]:
+        """Atomically claim exactly one due pending push outbox row."""
+        cutoff = time.time() if now is None else float(now)
+        owner = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            row = con.execute(
+                """
+                SELECT * FROM a2a_push_outbox
+                WHERE delivery_state = 'pending'
+                  AND attempts < ?
+                  AND next_attempt_at <= ?
+                  AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
+                ORDER BY next_attempt_at ASC, id ASC
+                LIMIT 1
+                """,
+                (self._PUSH_MAX_ATTEMPTS, cutoff, cutoff),
+            ).fetchone()
+            if not row:
+                con.commit()
+                return None
+            claim_deadline = cutoff + self._PUSH_CLAIM_TTL
+            cur = con.execute(
+                """
+                UPDATE a2a_push_outbox
+                SET claim_owner = ?, claim_deadline = ?, updated_at = ?
+                WHERE id = ?
+                  AND delivery_state = 'pending'
+                  AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
+                """,
+                (owner, claim_deadline, cutoff, int(row["id"]), cutoff),
+            )
+            con.commit()
+            if cur.rowcount != 1:
+                return None
+            claimed_row = con.execute(
+                "SELECT * FROM a2a_push_outbox WHERE id = ?",
+                (int(row["id"]),),
+            ).fetchone()
+        return dict(claimed_row) if claimed_row else None
+
+    def claim_push_outbox(self, outbox_id: int, now: float | None = None) -> Optional[dict]:
+        """Atomically claim one pending push outbox row for immediate delivery."""
+        cutoff = time.time() if now is None else float(now)
+        owner = f"{os.getpid()}:{threading.get_ident()}:{uuid.uuid4().hex}"
+        with self._connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            cur = con.execute(
+                """
+                UPDATE a2a_push_outbox
+                SET claim_owner = ?, claim_deadline = ?, updated_at = ?
+                WHERE id = ?
+                  AND delivery_state = 'pending'
+                  AND attempts < ?
+                  AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
+                """,
+                (owner, cutoff + self._PUSH_CLAIM_TTL, cutoff, outbox_id, self._PUSH_MAX_ATTEMPTS, cutoff),
+            )
+            con.commit()
+            if cur.rowcount != 1:
+                return None
+            row = con.execute(
+                "SELECT * FROM a2a_push_outbox WHERE id = ?",
+                (outbox_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def record_push_attempt(
+        self,
+        outbox_id: int,
+        *,
+        success: bool,
+        error: str = "",
+        claim_owner: str = "",
+    ) -> bool:
+        now = time.time()
+        with self._lock:
+            with self._connect() as con:
+                con.execute("BEGIN IMMEDIATE")
+                row = con.execute("SELECT * FROM a2a_push_outbox WHERE id = ?", (outbox_id,)).fetchone()
+                if not row:
+                    con.commit()
+                    return False
+                if row["delivery_state"] != "pending":
+                    con.commit()
+                    return False
+                if (row["claim_owner"] or claim_owner) and row["claim_owner"] != claim_owner:
+                    con.commit()
+                    return False
+                attempts = int(row["attempts"] or 0) + 1
+                if success:
+                    con.execute(
+                        "UPDATE a2a_push_outbox SET delivery_state = 'delivered', attempts = ?, "
+                        "last_attempt_at = ?, updated_at = ?, last_error = '', claim_owner = '', "
+                        "claim_deadline = NULL WHERE id = ? AND delivery_state = 'pending'",
+                        (attempts, now, now, outbox_id),
+                    )
+                    self.consume_push_config(
+                        str(row["task_id"]),
+                        str(row["config_id"] or ""),
+                        str(row["config_url"] or ""),
+                        int(row["config_version"] or 0),
+                        con=con,
+                    )
+                    con.commit()
+                    return True
+                delay = min(300.0, 2.0 ** min(attempts, 8))
+                if attempts >= self._PUSH_MAX_ATTEMPTS:
+                    con.execute(
+                        "UPDATE a2a_push_outbox SET delivery_state = 'failed', attempts = ?, "
+                        "last_attempt_at = ?, next_attempt_at = ?, updated_at = ?, last_error = ?, "
+                        "config_url = '', claim_owner = '', claim_deadline = NULL "
+                        "WHERE id = ? AND delivery_state = 'pending'",
+                        (attempts, now, now + delay, now, (error or "")[:500], outbox_id),
+                    )
+                    self.consume_push_config(
+                        str(row["task_id"]),
+                        str(row["config_id"] or ""),
+                        str(row["config_url"] or ""),
+                        int(row["config_version"] or 0),
+                        con=con,
+                    )
+                else:
+                    con.execute(
+                        "UPDATE a2a_push_outbox SET delivery_state = 'pending', attempts = ?, last_attempt_at = ?, "
+                        "next_attempt_at = ?, updated_at = ?, last_error = ?, claim_owner = '', "
+                        "claim_deadline = NULL WHERE id = ? AND delivery_state = 'pending'",
+                        (attempts, now, now + delay, now, (error or "")[:500], outbox_id),
+                    )
+                con.commit()
+                self._trim_locked()
+                return True
+
+    def pending_push_outbox_count(self) -> int:
+        with self._connect() as con:
+            row = con.execute(
+                "SELECT COUNT(*) FROM a2a_push_outbox WHERE delivery_state = 'pending'"
+            ).fetchone()
+        return int(row[0] if row else 0)
+
+    def complete(
+        self,
+        task_id: str,
+        state: str,
+        reply: str = "",
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> Optional[dict]:
         """Transition a task to an attention or terminal outcome. Idempotent for terminal states."""
         watchers: list[Future] = []
         with self._lock:
-            rec = self._tasks.get(task_id)
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
             if not rec or rec["state"] in TERMINAL_STATES:
                 return None
-            rec["state"] = state
-            rec["reply"] = reply
-            rec["completed_at"] = time.time()
-            watchers = self._watchers.pop(task_id, [])
-            self._trim_locked()
-            out = dict(rec)
+            out, watchers, _outbox = self._complete_record_locked_with_outbox(rec, state, reply)
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result((state, reply))
+        return out
+
+    def complete_with_push_outbox(
+        self,
+        task_id: str,
+        state: str,
+        reply: str,
+        payload: dict,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> tuple[Optional[dict], Optional[dict]]:
+        """Atomically persist terminal state and enqueue its push callback."""
+        watchers: list[Future] = []
+        out: Optional[dict] = None
+        outbox: Optional[dict] = None
+        with self._lock:
+            rec = self._get_scoped(task_id, agent_slug, tenant, peer)
+            if not rec or rec["state"] in TERMINAL_STATES:
+                return None, None
+            out, watchers, outbox = self._complete_record_locked_with_outbox(
+                rec,
+                state,
+                reply,
+                payload=payload,
+            )
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result((state, reply))
+        return out, outbox
+
+    def _complete_record_locked(self, rec: dict[str, Any], state: str, reply: str = "") -> tuple[dict, List[Future]]:
+        out, watchers, _outbox = self._complete_record_locked_with_outbox(rec, state, reply)
+        return out, watchers
+
+    def _complete_record_locked_with_outbox(
+        self,
+        rec: dict[str, Any],
+        state: str,
+        reply: str = "",
+        *,
+        payload: dict | None = None,
+    ) -> tuple[dict, List[Future], Optional[dict]]:
+        rec["state"] = state
+        rec["reply"] = reply
+        rec["completed_at"] = time.time()
+        self._clear_lease_locked(rec)
+        watchers = self._watchers.pop(self._storage_key_from_record(rec), [])
+        cfg = self._push_config_from_record(rec) if rec.get("push_url") else None
+        outbox: Optional[dict] = None
+        with self._connect() as con:
+            self._persist_task_in_conn(con, rec)
+            if cfg:
+                outbox = self._create_push_outbox_in_conn(
+                    con,
+                    cfg,
+                    payload or self._terminal_push_payload(rec, state, reply),
+                )
+        self._trim_locked()
+        return dict(rec), watchers, outbox
+
+    def _complete_scoped_record(self, rec: dict[str, Any], state: str, reply: str = "") -> Optional[dict]:
+        watchers: list[Future] = []
+        with self._lock:
+            current = self._tasks.get(self._storage_key_from_record(rec))
+            if not current or current["state"] in TERMINAL_STATES:
+                return None
+            out, watchers, _outbox = self._complete_record_locked_with_outbox(current, state, reply)
         for fut in watchers:
             if not fut.done():
                 fut.set_result((state, reply))
@@ -755,7 +1649,7 @@ class TaskStore:
             if rec["state"] in TERMINAL_STATES or rec["state"] in ATTENTION_STATES:
                 fut.set_result((rec["state"], rec.get("reply", "")))
             else:
-                self._watchers.setdefault(task_id, []).append(fut)
+                self._watchers.setdefault(self._storage_key_from_record(rec), []).append(fut)
             return fut
 
     def list(
@@ -790,25 +1684,61 @@ class TaskStore:
             return page, next_offset, total
         return page, next_offset
 
-    def fail_orphans(self, timeout_seconds: int = 300) -> list[str]:
+    def fail_orphans(self, timeout_seconds: int = 300) -> List[str]:
         with self._lock:
             now = time.time()
             stale = [
-                tid for tid, rec in self._tasks.items()
+                dict(rec) for rec in self._tasks.values()
                 if rec["state"] in ORPHANABLE_STATES
-                and now - rec["created_at"] > timeout_seconds
+                and (
+                    (rec.get("lease_deadline") is not None and float(rec.get("lease_deadline") or 0) <= now)
+                    or (rec.get("lease_deadline") is None and now - rec["created_at"] > timeout_seconds)
+                )
             ]
         failed = []
-        for tid in stale:
-            if self.complete(tid, STATE_FAILED, "[task orphaned — no reply produced]"):
-                failed.append(tid)
+        for snap in stale:
+            if self._fail_orphan_snapshot(snap, timeout_seconds):
+                failed.append(snap["task_id"])
         return failed
 
+    def _fail_orphan_snapshot(self, snap: dict[str, Any], timeout_seconds: int) -> Optional[dict]:
+        watchers: list[Future] = []
+        with self._lock:
+            current = self._tasks.get(self._storage_key_from_record(snap))
+            if not current or current["state"] not in ORPHANABLE_STATES:
+                return None
+            now = time.time()
+            for field in ("created_at", "lease_owner", "lease_generation", "lease_heartbeat_at", "lease_deadline"):
+                if current.get(field) != snap.get(field):
+                    return None
+            if current.get("lease_deadline") is not None:
+                if float(current.get("lease_deadline") or 0) > now:
+                    return None
+            elif now - float(current.get("created_at") or 0) <= timeout_seconds:
+                return None
+            out, watchers, _outbox = self._complete_record_locked_with_outbox(
+                current,
+                STATE_FAILED,
+                "[task orphaned — no reply produced]",
+            )
+        for fut in watchers:
+            if not fut.done():
+                fut.set_result((STATE_FAILED, "[task orphaned — no reply produced]"))
+        return out
+
     def _trim_locked(self) -> None:
-        terminal = [tid for tid, rec in self._tasks.items() if rec["state"] in TERMINAL_STATES]
+        terminal = [
+            (key, rec) for key, rec in self._tasks.items()
+            if rec["state"] in TERMINAL_STATES and not rec.get("push_url")
+        ]
         excess = len(terminal) - self._MAX_TERMINAL
-        for tid in terminal[:max(0, excess)]:
-            self._tasks.pop(tid, None)
+        if excess <= 0:
+            return
+        terminal.sort(key=lambda item: (float(item[1].get("completed_at") or item[1].get("created_at") or 0), item[0]))
+        for key, _old in terminal[:excess]:
+            rec = self._tasks.pop(key, None)
+            if rec:
+                self._delete_task_locked(rec)
 
     @staticmethod
     def to_task(rec: dict, history_length: Optional[int] = None, include_artifacts: bool = True) -> dict:

@@ -30,6 +30,7 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 from pathlib import Path
 from typing import Optional
@@ -126,6 +127,74 @@ def get_peer_tokens() -> dict[str, str]:
         if name and token:
             out[token] = name
     return out
+
+
+def peer_tokens_configured() -> bool:
+    """True when per-peer tokens are configured from either supported source."""
+    return bool(os.getenv("A2A_PEER_TOKENS", "").strip() or os.getenv("A2A_PEER_TOKENS_FILE", "").strip())
+
+
+def _peer_token_for_identity(identity: str) -> str:
+    """Return the exact token for one configured peer identity, or fail closed."""
+    if not peer_tokens_configured():
+        return ""
+    identity = str(identity or "").strip()
+    if not identity:
+        raise A2ASecretFileError(
+            "A2A push signing requires a selected peer identity when A2A_PEER_TOKENS is configured"
+        )
+    raw = _secret_value("A2A_PEER_TOKENS", "A2A_PEER_TOKENS_FILE")
+    matches: list[str] = []
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair or ":" not in pair:
+            continue
+        name, token = pair.split(":", 1)
+        if name.strip() == identity and token.strip():
+            matches.append(token.strip())
+    if not matches:
+        raise A2ASecretFileError(
+            f"A2A push peer identity {identity!r} not found in A2A_PEER_TOKENS"
+        )
+    if len(matches) != 1:
+        raise A2ASecretFileError(
+            f"A2A push peer identity {identity!r} is ambiguous in A2A_PEER_TOKENS"
+        )
+    return matches[0]
+
+
+def _peer_identity_occurrences(identity: str) -> int:
+    """Count exact configured records for one peer identity."""
+    if not peer_tokens_configured() or not identity:
+        return 0
+    raw = _secret_value("A2A_PEER_TOKENS", "A2A_PEER_TOKENS_FILE")
+    count = 0
+    for pair in raw.split(","):
+        pair = pair.strip()
+        if not pair or ":" not in pair:
+            continue
+        name, token = pair.split(":", 1)
+        if name.strip() == identity and token.strip():
+            count += 1
+    return count
+
+
+def select_push_peer_identity(authenticated_peer: str = "") -> str:
+    """Choose the durable peer identity used to sign push callbacks."""
+    configured_identity = os.getenv("A2A_PUSH_PEER_IDENTITY", "").strip()
+    authenticated_peer = str(authenticated_peer or "").strip()
+    if not peer_tokens_configured():
+        return authenticated_peer or configured_identity
+    if authenticated_peer:
+        if _peer_identity_occurrences(authenticated_peer):
+            _peer_token_for_identity(authenticated_peer)
+            return authenticated_peer
+    if configured_identity:
+        _peer_token_for_identity(configured_identity)
+        return configured_identity
+    raise A2ASecretFileError(
+        "A2A_PUSH_PEER_IDENTITY is required when A2A_PEER_TOKENS is configured and the authenticated peer is not a named token"
+    )
 
 
 def _parse_bearer(auth_header: Optional[str]) -> Optional[str]:
@@ -326,12 +395,38 @@ def redact_outbound(text: str) -> str:
 def get_push_secret() -> str:
     """Return the secret used for HMAC-SHA256 push notification signing.
 
-    Falls back to the bearer token if no dedicated push secret is set.
-    If neither is configured, push notifications are unsigned (localhost-only mode).
+    Uses an explicit push secret first, then an explicit named peer token, then
+    the bearer token.  If neither is configured, push notifications are unsigned
+    only when no peer-token source is present (localhost-only development mode).
     """
     secret = _secret_value("A2A_PUSH_SECRET", "A2A_PUSH_SECRET_FILE")
     if secret:
         return secret
+    peer_token = _peer_token_for_identity(os.getenv("A2A_PUSH_PEER_IDENTITY", "").strip())
+    if peer_token:
+        return peer_token
+    return get_bearer_token()
+
+
+def _named_push_peer_token() -> str:
+    """Select exactly one named token for outbound push signing.
+
+    A2A_PEER_TOKENS_FILE contains records like ``codex-runner:<token>`` for
+    inbound bearer auth.  For deployed bridge push signing, operators may set
+    A2A_PUSH_PEER_IDENTITY to choose exactly one record from that file.  We
+    intentionally do not infer the identity from arbitrary callback URLs.
+    """
+    identity = os.getenv("A2A_PUSH_PEER_IDENTITY", "").strip()
+    return _peer_token_for_identity(identity)
+
+
+def _push_secret_for_peer(peer_identity: str) -> str:
+    secret = _secret_value("A2A_PUSH_SECRET", "A2A_PUSH_SECRET_FILE")
+    if secret:
+        return secret
+    peer_token = _peer_token_for_identity(peer_identity)
+    if peer_token:
+        return peer_token
     return get_bearer_token()
 
 
@@ -349,12 +444,23 @@ def sign_push_payload(payload: dict) -> str:
     return hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
 
 
+def sign_push_payload_for_peer(payload: dict, peer_identity: str) -> str:
+    """HMAC-sign a push notification using the exact durable callback peer."""
+    secret = _push_secret_for_peer(peer_identity)
+    if not secret:
+        return ""
+    body = json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+
+
 # --------------------------------------------------------------------------
 # SSRF protection for push notification callback URLs
 # --------------------------------------------------------------------------
 
 import ipaddress
+import ssl
 import urllib.parse
+import http.client
 
 # Blocked IP ranges for push callback URLs (SSRF prevention).
 # Even in localhost-only mode we block these — a remote peer shouldn't
@@ -391,6 +497,8 @@ def is_safe_callback_url(url: str) -> bool:
     hostname = parsed.hostname or ""
     if not hostname:
         return False
+    if _is_private_callback_allowlisted(url):
+        return True
     hostname_lower = hostname.lower()
     if hostname_lower == "localhost":
         # Loopback callbacks only make sense for local testing.
@@ -402,13 +510,179 @@ def is_safe_callback_url(url: str) -> bool:
             return False
     try:
         ip = ipaddress.ip_address(hostname)
-        if ip.is_loopback or ip.is_link_local or ip.is_private or ip.is_reserved:
+        if _is_blocked_callback_ip(ip):
             if localhost_only() and ip.is_loopback:
                 return True
             return False
     except ValueError:
-        pass  # not an IP, it's a hostname — fine
+        # Hostnames must be resolved before allowing. Otherwise a DNS name that
+        # points at metadata, loopback, or RFC1918 space can bypass the literal
+        # IP checks above.
+        try:
+            infos = socket.getaddrinfo(hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        except OSError:
+            return False
+        if not infos:
+            return False
+        for info in infos:
+            sockaddr = info[4]
+            resolved = sockaddr[0] if sockaddr else ""
+            try:
+                resolved_ip = ipaddress.ip_address(resolved)
+            except ValueError:
+                return False
+            if _is_blocked_callback_ip(resolved_ip):
+                if localhost_only() and resolved_ip.is_loopback:
+                    continue
+                return False
     return True
+
+
+def _is_blocked_callback_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # Use is_global as the positive allow condition. It blocks loopback,
+    # link-local, RFC1918/ULA, reserved, unspecified, multicast, documentation,
+    # carrier-grade NAT/shared, and metadata-adjacent ranges without chasing
+    # each special-purpose allocation by hand.
+    return not ip.is_global
+
+
+def _is_private_callback_allowlisted(url: str) -> bool:
+    """Exact private callback escape hatch for source-owned internal peers.
+
+    This is intentionally narrow: only URLs listed verbatim in
+    A2A_ALLOWED_PRIVATE_CALLBACK_URLS bypass the private-address block. It is
+    not a general private-network allow switch.
+    """
+    allowed = os.getenv("A2A_ALLOWED_PRIVATE_CALLBACK_URLS", "")
+    if not allowed:
+        return False
+    return url.strip() in {item.strip() for item in allowed.split(",") if item.strip()}
+
+
+def _validated_callback_target(url: str) -> Optional[dict]:
+    """Resolve and validate the exact address a callback connection may use."""
+    if not url or not isinstance(url, str):
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return None
+    if parsed.scheme not in ("http", "https"):
+        return None
+    hostname = parsed.hostname or ""
+    if not hostname:
+        return None
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if _is_private_callback_allowlisted(url):
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except OSError:
+            return None
+        if not infos or not infos[0][4]:
+            return None
+        return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": str(infos[0][4][0])}
+    hostname_lower = hostname.lower()
+    if hostname_lower == "localhost":
+        if localhost_only():
+            return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": hostname}
+        return None
+    for prefix in _BLOCKED_PREFIXES:
+        if hostname_lower.startswith(prefix.lower()):
+            if localhost_only() and prefix in ("127.", "::1"):
+                return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": hostname}
+            return None
+    try:
+        ip = ipaddress.ip_address(hostname)
+        if _is_blocked_callback_ip(ip):
+            if localhost_only() and ip.is_loopback:
+                return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": str(ip)}
+            return None
+        return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": str(ip)}
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return None
+    safe_addr = ""
+    for info in infos:
+        sockaddr = info[4]
+        resolved = sockaddr[0] if sockaddr else ""
+        try:
+            resolved_ip = ipaddress.ip_address(resolved)
+        except ValueError:
+            return None
+        if _is_blocked_callback_ip(resolved_ip):
+            if localhost_only() and resolved_ip.is_loopback:
+                safe_addr = safe_addr or str(resolved_ip)
+                continue
+            return None
+        safe_addr = safe_addr or str(resolved_ip)
+    if not safe_addr:
+        return None
+    return {"url": url, "parsed": parsed, "host": hostname, "port": port, "addr": safe_addr}
+
+
+class _BoundHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, port: int, *, connect_addr: str, timeout: float):
+        super().__init__(host, port, timeout=timeout)
+        self._connect_addr = connect_addr
+
+    def connect(self) -> None:
+        source_address = getattr(self, "source_address", None)
+        self.sock = socket.create_connection((self._connect_addr, self.port), self.timeout, source_address)
+
+
+class _BoundHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, port: int, *, connect_addr: str, timeout: float):
+        self._ssl_context = ssl.create_default_context()
+        super().__init__(host, port, timeout=timeout, context=self._ssl_context)
+        self._connect_addr = connect_addr
+
+    def connect(self) -> None:
+        source_address = getattr(self, "source_address", None)
+        raw_sock = socket.create_connection((self._connect_addr, self.port), self.timeout, source_address)
+        self.sock = self._ssl_context.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+def post_callback_json(url: str, payload: dict, headers: dict[str, str], timeout: float = 10) -> int:
+    """POST JSON to a callback using the address validated for this request.
+
+    Redirects are rejected. The TCP connection is opened to the validated IP
+    while the original Host header and HTTPS SNI/certificate hostname stay bound
+    to the URL hostname.
+    """
+    target = _validated_callback_target(url)
+    if not target:
+        raise ValueError("unsafe callback URL")
+    parsed = target["parsed"]
+    body = json.dumps(payload).encode("utf-8")
+    path = urllib.parse.urlunparse(("", "", parsed.path or "/", parsed.params, parsed.query, ""))
+    request_headers = dict(headers)
+    request_headers["Host"] = parsed.netloc
+    request_headers["Content-Length"] = str(len(body))
+    conn_cls = _BoundHTTPSConnection if parsed.scheme == "https" else _BoundHTTPConnection
+    total_timeout = max(0.001, float(timeout or 0.001))
+    deadline = time.monotonic() + total_timeout
+
+    def remaining_timeout() -> float:
+        remaining_seconds = deadline - time.monotonic()
+        if remaining_seconds <= 0:
+            raise TimeoutError("callback response deadline exceeded")
+        return remaining_seconds
+
+    conn = conn_cls(target["host"], target["port"], connect_addr=target["addr"], timeout=total_timeout)
+    try:
+        conn.request("POST", path, body=body, headers=request_headers)
+        sock = getattr(conn, "sock", None)
+        if sock is not None:
+            sock.settimeout(remaining_timeout())
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError("callback redirects are not allowed")
+        return int(resp.status)
+    finally:
+        conn.close()
 
 
 # --------------------------------------------------------------------------

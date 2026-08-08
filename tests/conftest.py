@@ -395,6 +395,22 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "WHATSAPP_REQUIRE_MENTION",
     "DINGTALK_REQUIRE_MENTION",
     "MATRIX_REQUIRE_MENTION",
+    # A2A platform tests must not inherit live gateway routing/trust/storage
+    # knobs from a developer shell or delegated worker. Individual A2A tests set
+    # the exact values they need with monkeypatch.
+    "A2A_PEER_TOKENS",
+    "A2A_PEER_TOKENS_FILE",
+    "A2A_HOST",
+    "A2A_PORT",
+    "A2A_AGENT_NAME",
+    "A2A_PUBLIC_URL",
+    "A2A_TRUSTED_PEERS",
+    "A2A_ALLOW_ALL_USERS",
+    "A2A_TASK_STORE_PATH",
+    "A2A_ALLOWED_PRIVATE_CALLBACK_URLS",
+    "A2A_ADVERTISED_TOOLSETS",
+    "A2A_SERVED_AGENTS_FILE",
+    "A2A_HOME_CHANNEL",
 })
 
 

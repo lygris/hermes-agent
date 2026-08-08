@@ -315,6 +315,214 @@ class TestAudit:
         assert rec["task_id"] == "task-1"
 
 
+class TestBoundCallbackTransport:
+    def test_post_callback_binds_validated_address_and_rejects_dns_rebinding(self, monkeypatch):
+        monkeypatch.setenv("A2A_BEARER_TOKEN", "tok")
+        lookups = []
+        connects = []
+
+        def fake_getaddrinfo(host, port, *args, **kwargs):
+            lookups.append((host, port))
+            if len(lookups) == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port))]
+
+        class FakeResponse:
+            status = 204
+            def read(self, amt=None):
+                return b""
+
+        class FakeConn:
+            def __init__(self, host, port, *, connect_addr, timeout):
+                connects.append((host, port, connect_addr, timeout))
+            def request(self, method, path, body=None, headers=None):
+                assert method == "POST"
+                assert headers["Host"] == "rebind.example:8080"
+            def getresponse(self):
+                return FakeResponse()
+            def close(self):
+                pass
+
+        monkeypatch.setattr(security.socket, "getaddrinfo", fake_getaddrinfo)
+        monkeypatch.setattr(security, "_BoundHTTPConnection", FakeConn)
+
+        status = security.post_callback_json(
+            "http://rebind.example:8080/hook",
+            {"ok": True},
+            {"Content-Type": "application/json"},
+        )
+
+        assert status == 204
+        assert connects == [("rebind.example", 8080, "93.184.216.34", 10)]
+        assert lookups == [("rebind.example", 8080)]
+
+    def test_post_callback_rejects_redirect_to_private_even_when_source_allowlisted(self, monkeypatch):
+        allowed = "http://codex-runner:9910/a2a/callback"
+        monkeypatch.setenv("A2A_ALLOWED_PRIVATE_CALLBACK_URLS", allowed)
+        monkeypatch.setenv("A2A_BEARER_TOKEN", "tok")
+        monkeypatch.setattr(
+            security.socket,
+            "getaddrinfo",
+            lambda host, port, *args, **kwargs: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.44", port))],
+        )
+
+        class RedirectResponse:
+            status = 302
+            def read(self, amt=None):
+                return b""
+
+        class RedirectConn:
+            def __init__(self, *args, **kwargs):
+                pass
+            def request(self, *args, **kwargs):
+                pass
+            def getresponse(self):
+                return RedirectResponse()
+            def close(self):
+                pass
+
+        monkeypatch.setattr(security, "_BoundHTTPConnection", RedirectConn)
+
+        with pytest.raises(ValueError, match="redirects are not allowed"):
+            security.post_callback_json(allowed, {"ok": True}, {"Content-Type": "application/json"})
+
+        assert security.is_safe_callback_url("http://codex-runner:9910/a2a/other") is False
+
+    def test_post_callback_reads_bounded_response_body_and_closes(self, monkeypatch):
+        class BigResponse:
+            status = 204
+
+            def __init__(self):
+                self.read_sizes = []
+                self.remaining = 200_000
+
+            def read(self, amt=None):
+                assert amt is not None, "callback response reads must be bounded"
+                self.read_sizes.append(amt)
+                if self.remaining <= 0:
+                    return b""
+                n = min(amt, self.remaining)
+                self.remaining -= n
+                return b"x" * n
+
+        class FakeConn:
+            response = BigResponse()
+            closed = False
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return self.response
+
+            def close(self):
+                FakeConn.closed = True
+
+        monkeypatch.setattr(security, "_validated_callback_target", lambda url: {
+            "url": url,
+            "parsed": security.urllib.parse.urlparse(url),
+            "host": "example.com",
+            "port": 80,
+            "addr": "93.184.216.34",
+        })
+        monkeypatch.setattr(security, "_BoundHTTPConnection", FakeConn)
+
+        assert security.post_callback_json(
+            "http://example.com/hook", {"ok": True}, {"Content-Type": "application/json"}
+        ) == 204
+
+        assert FakeConn.closed is True
+        assert sum(FakeConn.response.read_sizes) <= 65_537
+
+    def test_post_callback_does_not_read_unused_response_body(self, monkeypatch):
+        class UnusedBodyResponse:
+            status = 204
+
+            def read(self, amt=None):
+                raise AssertionError("callback response body should not be read")
+
+        class FakeConn:
+            closed = False
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return UnusedBodyResponse()
+
+            def close(self):
+                FakeConn.closed = True
+
+        ticks = iter([0.0, 0.03, 0.06])
+        monkeypatch.setattr(security.time, "monotonic", lambda: next(ticks))
+        monkeypatch.setattr(security, "_validated_callback_target", lambda url: {
+            "url": url,
+            "parsed": security.urllib.parse.urlparse(url),
+            "host": "example.com",
+            "port": 80,
+            "addr": "93.184.216.34",
+        })
+        monkeypatch.setattr(security, "_BoundHTTPConnection", FakeConn)
+
+        assert security.post_callback_json(
+            "http://example.com/hook", {"ok": True}, {"Content-Type": "application/json"}, timeout=0.1
+        ) == 204
+
+        assert FakeConn.closed is True
+
+    def test_post_callback_returns_before_slow_trickle_body_finishes(self, monkeypatch):
+        received = threading.Event()
+
+        class SlowTrickleHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):  # noqa: A002
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                self.send_response(200)
+                self.send_header("Content-Length", "20")
+                self.end_headers()
+                received.set()
+                for _ in range(20):
+                    try:
+                        self.wfile.write(b"x")
+                        self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError):
+                        break
+                    time.sleep(0.05)
+
+        server = HTTPServer(("127.0.0.1", 0), SlowTrickleHandler)
+        port = server.server_address[1]
+        url = f"http://127.0.0.1:{port}/slow"
+        monkeypatch.setenv("A2A_ALLOWED_PRIVATE_CALLBACK_URLS", url)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            started = time.monotonic()
+            status = security.post_callback_json(
+                url,
+                {"ok": True},
+                {"Content-Type": "application/json"},
+                timeout=0.1,
+            )
+            elapsed = time.monotonic() - started
+            assert status == 200
+            assert received.wait(timeout=1)
+            assert elapsed < 0.35
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
 # --------------------------------------------------------------------------
 # Protocol v1.0 shapes
 # --------------------------------------------------------------------------
@@ -793,6 +1001,42 @@ class TestReplyCapture:
             adapter._pop_pending("task-1")
             adapter._pop_pending("task-2")
 
+    def test_canceled_task_late_reply_cannot_resolve_newer_same_context_task(self):
+        """An anchored late reply must never fall through to the context FIFO."""
+        adapter = _bare_adapter()
+        old = adapter._add_pending("task-old", "ctx-shared")
+        newer = adapter._add_pending("task-new", "ctx-shared")
+        assert adapter._resolve_task("task-old", protocol.STATE_CANCELED, "") is True
+        adapter._pop_pending("task-old")
+
+        async def run():
+            late = await adapter.send(
+                "ctx-shared",
+                "late old reply",
+                reply_to="stale-platform-message-id",
+                metadata={"notify": True, "reply_to_message_id": "task-old"},
+            )
+            assert late.success is True
+            assert old.result(timeout=0) == (protocol.STATE_CANCELED, "")
+            assert newer.done() is False
+
+            current = await adapter.send(
+                "ctx-shared",
+                "new task reply",
+                reply_to="task-new",
+                metadata={"notify": True},
+            )
+            assert current.success is True
+            assert newer.result(timeout=0) == (
+                protocol.STATE_COMPLETED,
+                "new task reply",
+            )
+
+        try:
+            asyncio.run(run())
+        finally:
+            adapter._pop_pending("task-new")
+
     def test_on_processing_complete_resolves_failure(self):
         """A failed run must resolve the future promptly (no reply timeout wait)."""
         from gateway.platforms.base import ProcessingOutcome
@@ -858,6 +1102,27 @@ class TestTaskRpcHandlers:
 
         assert resp["error"]["code"] == protocol.ERR_INVALID_PARAMS
         assert adapter.tasks.list(context_id="ctx-bad-config")[0] == []
+
+    def test_message_send_ambiguous_inline_push_config_fails_closed(self, monkeypatch):
+        monkeypatch.delenv("A2A_PUSH_SECRET", raising=False)
+        monkeypatch.delenv("A2A_PUSH_SECRET_FILE", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN", raising=False)
+        monkeypatch.delenv("A2A_BEARER_TOKEN_FILE", raising=False)
+        monkeypatch.delenv("A2A_PEER_TOKENS_FILE", raising=False)
+        monkeypatch.delenv("A2A_PUSH_PEER_IDENTITY", raising=False)
+        monkeypatch.setenv("A2A_PEER_TOKENS", "codex-runner:codex-token")
+        adapter = _bare_adapter()
+
+        resp = adapter._rpc_message_send(1, {
+            "configuration": {
+                "taskPushNotificationConfig": {"url": "https://example.com/hook"},
+            },
+            "message": protocol.text_message(protocol.ROLE_USER, "hello", context_id="ctx-ambiguous-push"),
+        }, "ip:127.0.0.1")
+
+        assert resp["error"]["code"] == protocol.ERR_INVALID_PARAMS
+        assert "push" in resp["error"]["message"].lower()
+        assert adapter.tasks.list(context_id="ctx-ambiguous-push")[0] == []
 
     def test_tasks_cancel_resets_turns_for_context(self):
         """Cancel must reset anti-loop turns for the task's CONTEXT (the old
@@ -2019,7 +2284,9 @@ class TestMultiAgentRouting:
             "message": protocol.text_message(protocol.ROLE_USER, "review it", context_id="ctx-follow"),
         }, "peer-x", agent=agent)["result"]
         assert first["status"]["state"] == protocol.STATE_INPUT_REQUIRED
-        adapter.tasks._tasks[first["id"]]["created_at"] = time.time() - 600
+        rec = adapter.tasks._get_scoped(first["id"])
+        assert rec is not None
+        rec["created_at"] = time.time() - 600
 
         followup_msg = protocol.text_message(protocol.ROLE_USER, "the hermes repo")
         followup_msg["taskId"] = first["id"]

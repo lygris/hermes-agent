@@ -50,8 +50,10 @@ accepts JSON-RPC
 and push notification configs (inline or via
 `tasks/pushNotificationConfig/create`). Incoming tasks are injected into your
 **live** agent session — the same agent that's talking to you, with full
-memory — and the reply is returned over A2A. Completed tasks stay queryable
-via `tasks/get`.
+memory — and the reply is returned over A2A. Tasks are stored in a SQLite
+database under Hermes home by default, so submitted, working,
+attention-required, and terminal tasks remain queryable via `tasks/get` after a
+process restart.
 
 ### Served profile routes
 
@@ -96,7 +98,9 @@ stripped from the peer-visible message.
   prompt-injection filters and framed as untrusted peer input; remote peers
   cannot invoke operator slash commands.
 - Outbound text is scrubbed of credential-shaped strings.
-- Push callbacks are SSRF-guarded and HMAC-SHA256 signed (`X-A2A-Signature`).
+- Push callbacks are SSRF-guarded, including DNS resolution checks, and
+  HMAC-SHA256 signed (`X-A2A-Signature`). Private callback targets are blocked
+  unless the exact callback URL is listed in `A2A_ALLOWED_PRIVATE_CALLBACK_URLS`.
 - Every exchange is logged to `~/.hermes/a2a_audit.jsonl`.
 - Conversations persist to `~/.hermes/a2a_conversations/` — they survive context
   compaction and restarts (`a2a_history` recalls them).
@@ -115,6 +119,8 @@ stripped from the peer-visible message.
 | `A2A_PUBLIC_URL` | _(unset)_ | Routable URL advertised on the card (reverse proxies). |
 | `A2A_TRUSTED_PEERS` | _(unset)_ | Allow-list of authenticated identities. |
 | `A2A_ALLOW_ALL_USERS` | `false` | Allow any authed peer (dev only). |
+| `A2A_TASK_STORE_PATH` | `$HERMES_HOME/a2a_tasks.sqlite3` | SQLite task-store path. Defaults to persistent Hermes home, never the process cwd. |
+| `A2A_ALLOWED_PRIVATE_CALLBACK_URLS` | _(unset)_ | Comma-separated exact callback URLs allowed to bypass private-address SSRF blocking. Use only for source-owned internal callbacks such as `http://codex-runner:9910/a2a/callback`. |
 | `A2A_RATE_LIMIT` | `60` | Requests/minute per identity. |
 | `A2A_MAX_PINGPONG_TURNS` | `5` | Anti-loop turn cap per context (max 20). |
 | `A2A_REPLY_TIMEOUT` | `300` | Seconds to wait for the agent's reply. |

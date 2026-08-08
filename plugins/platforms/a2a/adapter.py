@@ -39,7 +39,6 @@ import subprocess
 import threading
 import time
 import urllib.parse
-import urllib.request
 from collections import deque
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FuturesTimeout
@@ -60,11 +59,102 @@ from . import protocol, security
 logger = logging.getLogger(__name__)
 
 _DEFAULT_PORT = 9900
-_ORPHAN_TIMEOUT = 300  # seconds before a pending task is considered orphaned
+_ORPHAN_TIMEOUT = 90  # seconds before a pending task is considered orphaned
 _WATCHDOG_INTERVAL = 60  # seconds between orphaned task watchdog runs
 _MAX_BODY = 1_048_576  # 1MB max request body — prevents DoS via memory exhaustion
 _SSE_KEEPALIVE = 5  # seconds between SSE keepalive comments
 _SERVED_AGENTS_FILE_MAX_BYTES = 64 * 1024
+
+
+class _A2ALeaseKeeper:
+    """Renew a task lease in the background until the owner goes stale."""
+
+    def __init__(
+        self,
+        tasks: protocol.TaskStore,
+        lease: Optional[dict],
+        *,
+        agent_slug: str = "",
+        tenant: str = "",
+        peer: str = "",
+    ) -> None:
+        self._tasks = tasks
+        self._lease = lease or None
+        self._agent_slug = agent_slug
+        self._tenant = tenant
+        self._peer = peer
+        self._stop = threading.Event()
+        self._stale = False
+        self._thread: Optional[threading.Thread] = None
+        self._interval = 30.0
+        if self._lease:
+            try:
+                self._interval = max(
+                    0.1,
+                    min(
+                        30.0,
+                        (float(self._lease["deadline"]) - float(self._lease["heartbeat_at"])) / 2.0,
+                    ),
+                )
+            except (KeyError, TypeError, ValueError):
+                self._interval = 30.0
+
+    @property
+    def active(self) -> bool:
+        return self._lease is not None
+
+    @property
+    def stale(self) -> bool:
+        return self._stale
+
+    def _heartbeat(self) -> bool:
+        if not self._lease:
+            return False
+        if self._stop.is_set():
+            return True
+        ok = self._tasks.heartbeat_lease(
+            str(self._lease["task_id"]),
+            str(self._lease["owner"]),
+            int(self._lease["generation"]),
+            agent_slug=self._agent_slug,
+            tenant=self._tenant,
+            peer=self._peer,
+        )
+        if not ok:
+            self._stale = True
+        return ok
+
+    def start(self) -> "_A2ALeaseKeeper":
+        if not self._lease:
+            return self
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"a2a-lease-{str(self._lease['task_id'])[:8]}",
+            daemon=True,
+        )
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        while not self._stop.wait(self._interval):
+            if not self._heartbeat():
+                break
+
+    def beat(self) -> bool:
+        if not self._lease:
+            return True
+        return self._heartbeat()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread:
+            self._thread.join(timeout=1)
+
+    def __enter__(self) -> "_A2ALeaseKeeper":
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.stop()
 
 
 class A2AServedAgentsFileError(RuntimeError):
@@ -424,6 +514,10 @@ class A2AAdapter(BasePlatformAdapter):
         # Orphaned task watchdog
         self._watchdog_stop = threading.Event()
         self._watchdog_thread: Optional[threading.Thread] = None
+        self._push_stop = threading.Event()
+        self._push_thread: Optional[threading.Thread] = None
+        self._lifecycle_lock = threading.Lock()
+        self._worker_generation = 0
 
     @property
     def name(self) -> str:
@@ -457,28 +551,41 @@ class A2AAdapter(BasePlatformAdapter):
         except RuntimeError:
             self._loop = None
 
-        try:
-            self._httpd = _A2AServer((self.host, self.port), A2ARequestHandler, self)
-        except OSError as e:
-            logger.error("A2A: could not bind %s:%s — %s", self.host, self.port, e)
-            self._set_fatal_error("bind_failed", f"A2A bind failed: {e}", retryable=True)
-            return False
+        self._stop_worker_threads()
+        with self._lifecycle_lock:
+            self._worker_generation += 1
+            generation = self._worker_generation
+            self._watchdog_stop = threading.Event()
+            self._push_stop = threading.Event()
+            try:
+                self._httpd = _A2AServer((self.host, self.port), A2ARequestHandler, self)
+            except OSError as e:
+                logger.error("A2A: could not bind %s:%s — %s", self.host, self.port, e)
+                self._set_fatal_error("bind_failed", f"A2A bind failed: {e}", retryable=True)
+                return False
 
-        self._server_thread = threading.Thread(
-            target=self._httpd.serve_forever,
-            name="a2a-http",
-            daemon=True,
-        )
-        self._server_thread.start()
+            self._server_thread = threading.Thread(
+                target=self._httpd.serve_forever,
+                name=f"a2a-http-gen{generation}",
+                daemon=True,
+            )
+            self._server_thread.start()
 
-        # Reset watchdog state for reconnection (disconnect sets the event)
-        self._watchdog_stop.clear()
-        self._watchdog_thread = threading.Thread(
-            target=self._watchdog_loop,
-            name="a2a-watchdog",
-            daemon=True,
-        )
-        self._watchdog_thread.start()
+            self._watchdog_thread = threading.Thread(
+                target=self._watchdog_loop,
+                args=(generation, self._watchdog_stop),
+                name=f"a2a-watchdog-gen{generation}",
+                daemon=True,
+            )
+            self._watchdog_thread.start()
+
+            self._push_thread = threading.Thread(
+                target=self._push_outbox_loop,
+                args=(generation, self._push_stop),
+                name=f"a2a-push-outbox-gen{generation}",
+                daemon=True,
+            )
+            self._push_thread.start()
 
         self._mark_connected()
 
@@ -491,7 +598,7 @@ class A2AAdapter(BasePlatformAdapter):
 
     async def disconnect(self) -> None:
         self._mark_disconnected()
-        self._watchdog_stop.set()
+        self._stop_worker_threads()
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
@@ -506,18 +613,42 @@ class A2AAdapter(BasePlatformAdapter):
                     fut.set_result((protocol.STATE_FAILED, "[agent shutting down]"))
             self._pending.clear()
             self._pending_order.clear()
+        if self._watchdog_thread and not self._watchdog_thread.is_alive():
+            self._watchdog_thread = None
+        if self._push_thread and not self._push_thread.is_alive():
+            self._push_thread = None
+
+    def _stop_worker_threads(self) -> None:
+        self._watchdog_stop.set()
+        self._push_stop.set()
+        for thread in (self._watchdog_thread, self._push_thread):
+            if thread and thread.is_alive() and thread is not threading.current_thread():
+                thread.join(timeout=5)
 
     # ── Orphaned task watchdog ─────────────────────────────────────────────
 
-    def _watchdog_loop(self) -> None:
+    def _watchdog_loop(self, generation: int = 0, stop_event: Optional[threading.Event] = None) -> None:
         """Background thread that fails orphaned tasks (keeps them queryable)."""
-        while not self._watchdog_stop.wait(_WATCHDOG_INTERVAL):
+        stop_event = stop_event or self._watchdog_stop
+        while not stop_event.wait(_WATCHDOG_INTERVAL):
+            if generation and generation != self._worker_generation:
+                return
             try:
                 for tid in self.tasks.fail_orphans(_ORPHAN_TIMEOUT):
                     logger.warning("A2A: orphaned task %s marked failed (timeout %ds)", tid, _ORPHAN_TIMEOUT)
                     protocol.metrics.tasks_failed += 1
             except Exception:
                 logger.debug("A2A: watchdog error", exc_info=True)
+
+    def _push_outbox_loop(self, generation: int = 0, stop_event: Optional[threading.Event] = None) -> None:
+        stop_event = stop_event or self._push_stop
+        while not stop_event.wait(1.0):
+            if generation and generation != self._worker_generation:
+                return
+            try:
+                self.drain_push_outbox(limit=20)
+            except Exception:
+                logger.debug("A2A: push outbox error", exc_info=True)
 
     # ── Agent routing + Agent Cards ───────────────────────────────────────
 
@@ -816,9 +947,11 @@ class A2AAdapter(BasePlatformAdapter):
 
     # ── Pending reply plumbing ────────────────────────────────────────────
 
-    def _add_pending(self, task_id: str, context_id: str) -> Future:
+    def _add_pending(self, task_id: str, context_id: str) -> Optional[Future]:
         fut: Future = Future()
         with self._pending_lock:
+            if task_id in self._pending:
+                return None
             self._pending[task_id] = (context_id, fut)
             self._pending_order.setdefault(context_id, deque()).append(task_id)
         return fut
@@ -910,6 +1043,24 @@ class A2AAdapter(BasePlatformAdapter):
     def _is_task_error(value: Optional[dict]) -> bool:
         return isinstance(value, dict) and "__a2a_task_error__" in value
 
+    def _current_task_result(
+        self,
+        task_id: str,
+        context_id: str,
+        created_iso: str,
+        scope: tuple[str, str],
+        peer: str,
+    ) -> tuple[dict, None]:
+        """Return the durable task when another live lease owns dispatch."""
+        current = self.tasks.get(task_id, *scope, peer=peer) or {}
+        return protocol.build_task(
+            task_id,
+            context_id,
+            str(current.get("state") or protocol.STATE_WORKING),
+            str(current.get("reply") or ""),
+            created_at=str(current.get("created_iso") or created_iso),
+        ), None
+
     def _record_task_outcome(
         self,
         *,
@@ -919,13 +1070,36 @@ class A2AAdapter(BasePlatformAdapter):
         state: str,
         reply: str,
         started: float,
+        agent: Optional[dict] = None,
+        lease: Optional[dict] = None,
     ) -> tuple[str, str]:
         state, reply = self._normalize_terminal_reply(state, reply)
-        completed = self.tasks.complete(task_id, state, reply)
+        payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
+        if lease:
+            completed, outbox = self.tasks.complete_with_lease(
+                task_id,
+                lease["owner"],
+                int(lease["generation"]),
+                state,
+                reply,
+                payload,
+                *self._scope_for_agent(agent),
+                peer=peer,
+            )
+        else:
+            completed, outbox = self.tasks.complete_with_push_outbox(
+                task_id,
+                state,
+                reply,
+                payload,
+                *self._scope_for_agent(agent),
+                peer=peer,
+            )
         if completed is None:
             # The task may have been canceled while a background profile was
-            # still running. Respect the already-terminal state and do not emit
-            # a conflicting reply, push notification, or metric.
+            # still running, or its lease may have been superseded/orphaned.
+            # Respect the already-terminal state and do not emit a conflicting
+            # reply, push notification, or metric.
             rec = self.tasks.get(task_id)
             return (rec.get("state", state), rec.get("reply", "")) if rec else (state, reply)
 
@@ -941,8 +1115,37 @@ class A2AAdapter(BasePlatformAdapter):
             protocol.metrics.record_latency(time.time() - started)
         else:
             protocol.metrics.tasks_failed += 1
-        self._send_push_notification(task_id, context_id, reply, state)
+        if outbox:
+            claimed = self.tasks.claim_push_outbox(int(outbox["id"]))
+            if claimed:
+                self._deliver_push_outbox(claimed)
         return state, reply
+
+    def _finalize_terminal_task(
+        self,
+        *,
+        task_id: str,
+        context_id: str,
+        peer: str,
+        state: str,
+        reply: str = "",
+        agent: Optional[dict] = None,
+        deliver_now: bool = True,
+    ) -> Optional[dict]:
+        payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
+        completed, outbox = self.tasks.complete_with_push_outbox(
+            task_id,
+            state,
+            reply,
+            payload,
+            *self._scope_for_agent(agent),
+            peer=peer,
+        )
+        if deliver_now and outbox:
+            claimed = self.tasks.claim_push_outbox(int(outbox["id"]))
+            if claimed:
+                self._deliver_push_outbox(claimed)
+        return completed
 
     def _forward_profile_task_background(
         self,
@@ -952,11 +1155,26 @@ class A2AAdapter(BasePlatformAdapter):
         task_id: str,
         framed: str,
         started: float,
+        lease: Optional[dict] = None,
     ) -> None:
-        try:
-            reply, state = self._forward_to_profile(agent, peer, context_id, framed)
-        except Exception as exc:
-            reply, state = security.redact_outbound(f"Profile dispatch failed: {exc}"), protocol.STATE_FAILED
+        with _A2ALeaseKeeper(
+            self.tasks,
+            lease,
+            agent_slug=self._scope_for_agent(agent)[0],
+            tenant=self._scope_for_agent(agent)[1],
+            peer=peer,
+        ) as keeper:
+            try:
+                try:
+                    reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
+                except TypeError as exc:
+                    if "unexpected keyword" not in str(exc):
+                        raise
+                    reply, state = self._forward_to_profile(agent, peer, context_id, framed)
+            except Exception as exc:
+                reply, state = security.redact_outbound(f"Profile dispatch failed: {exc}"), protocol.STATE_FAILED
+            if keeper.stale:
+                return
         self._record_task_outcome(
             task_id=task_id,
             context_id=context_id,
@@ -964,11 +1182,26 @@ class A2AAdapter(BasePlatformAdapter):
             state=state,
             reply=reply,
             started=started,
+            agent=agent,
+            lease=lease,
         )
 
     def _finalize_local_task_background(self, pending: dict) -> None:
         state, reply = self._await_reply(pending)
         self._finalize_task(pending, state, reply)
+
+    def _inline_push_config_error(self, params: dict, peer: str) -> Optional[dict]:
+        cfg = (params.get("configuration") or {}).get("taskPushNotificationConfig") or {}
+        if not isinstance(cfg, dict):
+            return None
+        url = cfg.get("url") or (cfg.get("pushNotificationConfig") or {}).get("url") or ""
+        if not url:
+            return None
+        try:
+            security.select_push_peer_identity(peer)
+        except security.A2ASecretFileError as exc:
+            return self._task_error(protocol.ERR_INVALID_PARAMS, str(exc))
+        return None
 
     # ── Inbound task handling ─────────────────────────────────────────────
 
@@ -983,6 +1216,9 @@ class A2AAdapter(BasePlatformAdapter):
         config_error = self._configuration_error(params)
         if config_error is not None:
             return config_error, None
+        push_config_error = self._inline_push_config_error(params, peer)
+        if push_config_error is not None:
+            return push_config_error, None
         text = protocol.extract_text(params)
         requested_task_id = protocol.extract_task_id(params)
         message_context_id = protocol.extract_context_id(params)
@@ -1026,21 +1262,39 @@ class A2AAdapter(BasePlatformAdapter):
             logger.warning("A2A: anti-loop triggered for context %s (turn %d > %d)",
                            context_id, turn, protocol.max_pingpong_turns())
             rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
-            self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
-            return protocol.build_task(
-                task_id, context_id, protocol.STATE_REJECTED,
+            self._register_inline_push(task_id, params, peer=peer, agent=agent)
+            reply = (
                 f"Anti-loop protection: context {context_id} exceeded "
                 f"{protocol.max_pingpong_turns()} turns. Start a new context or "
-                f"increase A2A_MAX_PINGPONG_TURNS.",
+                f"increase A2A_MAX_PINGPONG_TURNS."
+            )
+            self._finalize_terminal_task(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=protocol.STATE_REJECTED,
+                reply=reply,
+                agent=agent,
+            )
+            return protocol.build_task(
+                task_id, context_id, protocol.STATE_REJECTED, reply,
                 created_at=rec["created_iso"],
             ), None
 
         if not text:
             rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
-            self.tasks.complete(task_id, protocol.STATE_REJECTED, "")
+            self._register_inline_push(task_id, params, peer=peer, agent=agent)
+            reply = "Empty task — nothing to do."
+            self._finalize_terminal_task(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=protocol.STATE_REJECTED,
+                reply=reply,
+                agent=agent,
+            )
             return protocol.build_task(
-                task_id, context_id, protocol.STATE_REJECTED,
-                "Empty task — nothing to do.", created_at=rec["created_iso"],
+                task_id, context_id, protocol.STATE_REJECTED, reply, created_at=rec["created_iso"],
             ), None
 
         framed = security.wrap_inbound(peer, text)
@@ -1056,10 +1310,19 @@ class A2AAdapter(BasePlatformAdapter):
         if not agent.get("local", True):
             if self._return_immediately(params):
                 self.tasks.set_state(task_id, protocol.STATE_WORKING)
+                lease = self.tasks.acquire_lease(
+                    task_id,
+                    f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
+                    None,
+                    *scope,
+                    peer=peer,
+                )
+                if lease is None:
+                    return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
                 started = time.time()
                 threading.Thread(
                     target=self._forward_profile_task_background,
-                    args=(agent, peer, context_id, task_id, framed, started),
+                    args=(agent, peer, context_id, task_id, framed, started, lease),
                     name=f"a2a-forward-{agent.get('slug') or 'profile'}-{task_id[:8]}",
                     daemon=True,
                 ).start()
@@ -1069,8 +1332,22 @@ class A2AAdapter(BasePlatformAdapter):
                     protocol.STATE_WORKING,
                     created_at=rec["created_iso"],
                 ), None
+            lease = self.tasks.acquire_lease(
+                task_id,
+                f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
+                None,
+                *scope,
+                peer=peer,
+            )
+            if lease is None:
+                return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
             started = time.time()
-            reply, state = self._forward_to_profile(agent, peer, context_id, framed)
+            try:
+                reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
+            except TypeError as exc:
+                if "unexpected keyword" not in str(exc):
+                    raise
+                reply, state = self._forward_to_profile(agent, peer, context_id, framed)
             state, reply = self._record_task_outcome(
                 task_id=task_id,
                 context_id=context_id,
@@ -1078,19 +1355,50 @@ class A2AAdapter(BasePlatformAdapter):
                 state=state,
                 reply=reply,
                 started=started,
+                agent=agent,
+                lease=lease,
             )
             return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
 
         if self._loop is None or self._message_handler is None:
-            self.tasks.complete(task_id, protocol.STATE_FAILED, "")
+            reply = "Agent gateway not ready to accept A2A tasks."
+            self._finalize_terminal_task(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=protocol.STATE_FAILED,
+                reply=reply,
+                agent=agent,
+            )
             protocol.metrics.tasks_failed += 1
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_FAILED,
-                "Agent gateway not ready to accept A2A tasks.",
+                reply,
                 created_at=rec["created_iso"],
             ), None
 
+        # Reserve pending resolution before making the task cancelable as
+        # WORKING. A concurrent cancellation can then resolve this exact
+        # future, and duplicate continuations cannot overwrite it.
         fut = self._add_pending(task_id, context_id)
+        if fut is None:
+            return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
+
+        try:
+            self.tasks.set_state(task_id, protocol.STATE_WORKING)
+            lease = self.tasks.acquire_lease(
+                task_id,
+                f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
+                None,
+                *scope,
+                peer=peer,
+            )
+        except Exception:
+            self._pop_pending(task_id)
+            raise
+        if lease is None:
+            self._pop_pending(task_id)
+            return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
 
         event = MessageEvent(
             text=framed,
@@ -1106,18 +1414,38 @@ class A2AAdapter(BasePlatformAdapter):
         )
 
         try:
-            asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
+            # Cancellation and coroutine submission share the task-store lock
+            # as their ordering boundary. If cancellation/expiry won first,
+            # submit no agent work and remove the pending reservation. If this
+            # admission wins, later cancellation is unambiguously post-launch.
+            with self.tasks.lease_admission(
+                str(lease["task_id"]),
+                str(lease["owner"]),
+                int(lease["generation"]),
+                *scope,
+                peer=peer,
+            ) as admitted:
+                if not admitted:
+                    self._pop_pending(task_id)
+                    return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
+                asyncio.run_coroutine_threadsafe(self.handle_message(event), self._loop)
         except Exception as e:
             self._pop_pending(task_id)
             msg = security.redact_outbound(f"Dispatch failed: {e}")
-            self.tasks.complete(task_id, protocol.STATE_FAILED, msg)
+            self._finalize_terminal_task(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=protocol.STATE_FAILED,
+                reply=msg,
+                agent=agent,
+            )
             protocol.metrics.tasks_failed += 1
             return protocol.build_task(
                 task_id, context_id, protocol.STATE_FAILED, msg,
                 created_at=rec["created_iso"],
             ), None
 
-        self.tasks.set_state(task_id, protocol.STATE_WORKING)
         pending = {
             "task_id": task_id,
             "context_id": context_id,
@@ -1125,6 +1453,8 @@ class A2AAdapter(BasePlatformAdapter):
             "future": fut,
             "created_iso": rec["created_iso"],
             "started": time.time(),
+            "agent": agent,
+            "lease": lease,
         }
         if self._return_immediately(params):
             threading.Thread(
@@ -1191,7 +1521,16 @@ class A2AAdapter(BasePlatformAdapter):
         except Exception:
             logger.debug("A2A: could not title forwarded session", exc_info=True)
 
-    def _forward_to_profile(self, agent: dict, peer: str, context_id: str, framed_text: str) -> tuple[str, str]:
+    def _forward_to_profile(
+        self,
+        agent: dict,
+        peer: str,
+        context_id: str,
+        framed_text: str,
+        *,
+        task_id: str = "",
+        lease: Optional[dict] = None,
+    ) -> tuple[str, str]:
         """Forward a routed A2A task to another local Hermes profile.
 
         First contact creates a normal ``source=a2a`` CLI session, records its
@@ -1207,7 +1546,48 @@ class A2AAdapter(BasePlatformAdapter):
         timeout = int(agent.get("timeout") or _reply_timeout())
 
         lock = self._forward_lock(key)
-        with lock:
+        with _A2ALeaseKeeper(self.tasks, lease, agent_slug=slug, tenant=str(agent.get("tenant") or ""), peer=peer) as keeper:
+            while not lock.acquire(timeout=0.1):
+                if keeper.stale:
+                    return "[task lease expired before profile dispatch]", protocol.STATE_FAILED
+            try:
+                # The lease can be superseded between the waiter's last
+                # background heartbeat and lock acquisition. Re-attest the
+                # exact owner/generation before launching profile work so a
+                # stale waiter cannot duplicate external side effects.
+                if keeper.active and not keeper.beat():
+                    return "[task lease expired before profile dispatch]", protocol.STATE_FAILED
+                return self._run_forward_to_profile_locked(
+                    agent,
+                    peer,
+                    context_id,
+                    framed_text,
+                    task_id=task_id,
+                    lease=lease,
+                    keeper=keeper,
+                    session_title=session_title,
+                    key=key,
+                    timeout=timeout,
+                    profile=profile,
+                )
+            finally:
+                lock.release()
+
+    def _run_forward_to_profile_locked(
+        self,
+        agent: dict,
+        peer: str,
+        context_id: str,
+        framed_text: str,
+        *,
+        task_id: str = "",
+        lease: Optional[dict] = None,
+        keeper: Optional[_A2ALeaseKeeper] = None,
+        session_title: str,
+        key: tuple[str, str, str],
+        timeout: int,
+        profile: str,
+    ) -> tuple[str, str]:
             session_id = self._profile_sessions.get(key) or self._lookup_forward_session(profile, session_title)
             cmd = ["hermes", "chat", "-q", framed_text, "-Q", "--source", "a2a"]
             if session_id:
@@ -1220,23 +1600,59 @@ class A2AAdapter(BasePlatformAdapter):
             env["HERMES_A2A_PEER"] = peer
             start = time.time()
             try:
-                proc = subprocess.run(
-                    cmd, capture_output=True, text=True, timeout=timeout,
-                    env=env, check=False, stdin=subprocess.DEVNULL,
-                )
-            except subprocess.TimeoutExpired:
-                return "[profile did not reply in time]", protocol.STATE_FAILED
+                def launch() -> subprocess.Popen:
+                    return subprocess.Popen(
+                        cmd,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        env=env,
+                        stdin=subprocess.DEVNULL,
+                    )
+
+                if keeper and keeper.active and lease:
+                    slug = str(agent.get("slug") or profile or "agent")
+                    tenant = str(agent.get("tenant") or "")
+                    with self.tasks.lease_admission(
+                        str(lease["task_id"]),
+                        str(lease["owner"]),
+                        int(lease["generation"]),
+                        slug,
+                        tenant,
+                        peer,
+                    ) as admitted:
+                        if not admitted:
+                            return "[task lease expired before profile dispatch]", protocol.STATE_FAILED
+                        proc = launch()
+                else:
+                    proc = launch()
+            except Exception as e:
+                return security.redact_outbound(f"Profile dispatch failed: {e}"), protocol.STATE_FAILED
+            try:
+                while True:
+                    try:
+                        stdout, stderr = proc.communicate(timeout=30)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if keeper and keeper.active and not keeper.beat():
+                            proc.kill()
+                            proc.communicate()
+                            return "[task lease expired during profile dispatch]", protocol.STATE_FAILED
+                        if time.time() - start >= timeout:
+                            proc.kill()
+                            proc.communicate()
+                            return "[profile did not reply in time]", protocol.STATE_FAILED
             except Exception as e:
                 return security.redact_outbound(f"Profile dispatch failed: {e}"), protocol.STATE_FAILED
             if proc.returncode != 0:
-                msg = (proc.stderr or proc.stdout or f"profile exited {proc.returncode}").strip()
+                msg = (stderr or stdout or f"profile exited {proc.returncode}").strip()
                 return security.redact_outbound(msg[-2000:]), protocol.STATE_FAILED
             if not session_id:
                 session_id = self._latest_a2a_session(profile, start)
                 if session_id:
                     self._profile_sessions[key] = session_id
                     self._title_forward_session(profile, session_id, session_title)
-            return security.redact_outbound((proc.stdout or "").strip()), protocol.STATE_COMPLETED
+            return security.redact_outbound((stdout or "").strip()), protocol.STATE_COMPLETED
 
     def _finalize_task(self, pending: dict, state: str, reply: str) -> tuple[str, str]:
         """Record the outcome of a dispatched task. Returns (state, reply) after
@@ -1253,6 +1669,8 @@ class A2AAdapter(BasePlatformAdapter):
             state=state,
             reply=reply,
             started=pending["started"],
+            agent=pending.get("agent"),
+            lease=pending.get("lease"),
         )
 
     def _await_reply(self, pending: dict, keepalive=None) -> tuple[str, str]:
@@ -1264,10 +1682,34 @@ class A2AAdapter(BasePlatformAdapter):
         """
         fut: Future = pending["future"]
         deadline = pending["started"] + _reply_timeout()
-        while True:
+        lease = pending.get("lease") or None
+        lease_interval = 30.0
+        if lease:
             try:
-                return fut.result(timeout=_SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time()))
+                lease_interval = max(
+                    0.1,
+                    min(30.0, (float(lease["deadline"]) - float(lease["heartbeat_at"])) / 2.0),
+                )
+            except (KeyError, TypeError, ValueError):
+                lease_interval = 30.0
+        while True:
+            wait_timeout = _SSE_KEEPALIVE if keepalive else max(0.0, deadline - time.time())
+            if lease:
+                wait_timeout = min(wait_timeout, lease_interval)
+            try:
+                return fut.result(timeout=wait_timeout)
             except FuturesTimeout:
+                if lease:
+                    ok = self.tasks.heartbeat_lease(
+                        pending["task_id"],
+                        lease["owner"],
+                        int(lease["generation"]),
+                        agent_slug=self._scope_for_agent(pending.get("agent"))[0],
+                        tenant=self._scope_for_agent(pending.get("agent"))[1],
+                        peer=pending.get("peer", ""),
+                    )
+                    if not ok:
+                        return (protocol.STATE_FAILED, "[task lease expired before completion]")
                 if time.time() >= deadline:
                     return (protocol.STATE_FAILED, "[agent did not reply in time]")
                 if keepalive:
@@ -1286,6 +1728,8 @@ class A2AAdapter(BasePlatformAdapter):
                 return protocol.jsonrpc_error(req_id, err["code"], err["message"])
             result = protocol.send_message_response(terminal) if v1_response else terminal
             return protocol.jsonrpc_result(req_id, result)
+        if pending is None:
+            return protocol.jsonrpc_error(req_id, protocol.ERR_INVALID_PARAMS, "task dispatch did not produce a pending task")
         state, reply = self._await_reply(pending)
         state, reply = self._finalize_task(pending, state, reply)
         task = protocol.build_task(
@@ -1454,7 +1898,14 @@ class A2AAdapter(BasePlatformAdapter):
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_CANCELABLE,
                 f"task {task_id} already {rec['state']}")
-        self.tasks.complete(task_id, protocol.STATE_CANCELED, "")
+        self._finalize_terminal_task(
+            task_id=task_id,
+            context_id=rec["context_id"],
+            peer=peer,
+            state=protocol.STATE_CANCELED,
+            reply="",
+            agent=agent,
+        )
         self._turns.reset(rec["context_id"])
         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
         rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer) or rec
@@ -1469,7 +1920,18 @@ class A2AAdapter(BasePlatformAdapter):
             return
         url = cfg.get("url") or (cfg.get("pushNotificationConfig") or {}).get("url") or ""
         if url:
-            self.tasks.set_push_config(task_id, str(url), *self._scope_for_agent(agent), peer=peer)
+            try:
+                push_peer = security.select_push_peer_identity(peer)
+            except security.A2ASecretFileError:
+                logger.warning("A2A: inline push config ignored because push peer identity is ambiguous")
+                return
+            self.tasks.set_push_config(
+                task_id,
+                str(url),
+                *self._scope_for_agent(agent),
+                peer=peer,
+                push_peer=push_peer,
+            )
 
     def _rpc_push_config_create(self, req_id: Any, params: dict, peer: str = "", agent: Optional[dict] = None) -> dict:
         task_id = str(params.get("taskId") or "")
@@ -1479,7 +1941,11 @@ class A2AAdapter(BasePlatformAdapter):
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_INVALID_PARAMS,
                 "taskId and pushNotificationConfig.url required")
-        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent), peer=peer)
+        try:
+            push_peer = security.select_push_peer_identity(peer)
+        except security.A2ASecretFileError as exc:
+            return protocol.jsonrpc_error(req_id, protocol.ERR_INVALID_PARAMS, str(exc))
+        stored = self.tasks.set_push_config(task_id, url, *self._scope_for_agent(agent), peer=peer, push_peer=push_peer)
         if stored is None:
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_FOUND, f"task not found: {task_id}")
@@ -1531,42 +1997,104 @@ class A2AAdapter(BasePlatformAdapter):
         addresses (169.254.x.x metadata, loopback, RFC1918 private ranges)
         unless we're in localhost-only mode (where internal access is expected).
         """
-        callback_url = self.tasks.pop_push_url(task_id)
-        if not callback_url:
-            return
-
-        if not security.is_safe_callback_url(callback_url):
-            logger.warning("A2A: push notification for task %s blocked — unsafe callback URL: %s",
-                           task_id, callback_url)
-            protocol.metrics.push_failed += 1
-            return
-
         # Push payload uses the StreamResponse format (same as streaming).
         payload = protocol.status_update(task_id, context_id, state, (reply or "")[:2000])
 
+        outbox = self.tasks.create_push_outbox(task_id, payload)
+        if not outbox:
+            return
+        claimed = self.tasks.claim_push_outbox(int(outbox["id"]))
+        if claimed:
+            self._deliver_push_outbox(claimed)
+
+    @staticmethod
+    def _safe_callback_label(url: str) -> str:
         try:
-            signature = security.sign_push_payload(payload)
+            parsed = urllib.parse.urlparse(url)
+            host = parsed.hostname or ""
+            port = f":{parsed.port}" if parsed.port else ""
+            return f"{parsed.scheme}://{host}{port}{parsed.path or '/'}"
+        except Exception:
+            return "[invalid callback URL]"
+
+    def drain_push_outbox(self, limit: int = 20) -> int:
+        sent = 0
+        for _ in range(max(1, int(limit or 20))):
+            outbox = self.tasks.claim_next_push_outbox()
+            if not outbox:
+                break
+            if self._deliver_push_outbox(outbox):
+                sent += 1
+        return sent
+
+    def _deliver_push_outbox(self, outbox: dict) -> bool:
+        task_id = str(outbox.get("task_id") or "")
+        callback_url = str(outbox.get("config_url") or "")
+        claim_owner = str(outbox.get("claim_owner") or "")
+        if not callback_url:
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error="missing callback URL", claim_owner=claim_owner
+            )
+            protocol.metrics.push_failed += 1
+            return False
+
+        try:
+            payload = json.loads(str(outbox.get("payload_json") or "{}"))
+        except json.JSONDecodeError as e:
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error=f"invalid payload: {e}", claim_owner=claim_owner
+            )
+            protocol.metrics.push_failed += 1
+            return False
+
+        try:
+            signature = security.sign_push_payload_for_peer(
+                payload,
+                str(outbox.get("push_peer") or outbox.get("peer") or ""),
+            )
         except security.A2ASecretFileError as e:
             protocol.metrics.push_failed += 1
             logger.warning("A2A: push notification for task %s not sent — invalid secret file config: %s", task_id, e)
-            return
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error="invalid secret file config", claim_owner=claim_owner
+            )
+            return False
         headers = {"Content-Type": "application/json"}
         if signature:
             headers["X-A2A-Signature"] = signature
+        elif security.peer_tokens_configured():
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error="missing push signature", claim_owner=claim_owner
+            )
+            protocol.metrics.push_failed += 1
+            logger.warning("A2A: push notification for task %s not sent — no push signature configured", task_id)
+            return False
 
         try:
-            data = json.dumps(payload).encode("utf-8")
-            req = urllib.request.Request(callback_url, data=data, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=10) as resp:  # noqa: S310
-                if 200 <= resp.status < 300:
-                    protocol.metrics.push_sent += 1
-                    logger.debug("A2A: push notification sent for task %s", task_id)
-                else:
-                    protocol.metrics.push_failed += 1
-                    logger.warning("A2A: push notification for task %s got HTTP %d", task_id, resp.status)
+            status = security.post_callback_json(callback_url, payload, headers, timeout=10)
+            if 200 <= status < 300:
+                self.tasks.record_push_attempt(int(outbox["id"]), success=True, claim_owner=claim_owner)
+                protocol.metrics.push_sent += 1
+                logger.debug("A2A: push notification sent for task %s", task_id)
+                return True
+            protocol.metrics.push_failed += 1
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error=f"HTTP {status}", claim_owner=claim_owner
+            )
+            logger.warning(
+                "A2A: push notification for task %s got HTTP %d from %s",
+                task_id, status, self._safe_callback_label(callback_url),
+            )
         except Exception as e:
             protocol.metrics.push_failed += 1
-            logger.warning("A2A: push notification for task %s failed: %s", task_id, e)
+            self.tasks.record_push_attempt(
+                int(outbox["id"]), success=False, error=str(e), claim_owner=claim_owner
+            )
+            logger.warning(
+                "A2A: push notification for task %s failed for %s: %s",
+                task_id, self._safe_callback_label(callback_url), e,
+            )
+        return False
 
     # ── Sending (the agent's reply path) ──────────────────────────────────
 
@@ -1579,9 +2107,12 @@ class A2AAdapter(BasePlatformAdapter):
     ):
         """Fulfil the pending reply Future for this context.
 
-        ``chat_id`` is the A2A context id we set as the source chat_id; the
-        oldest outstanding task for that context receives the reply (the
-        gateway session processes messages in order).
+        ``chat_id`` is the A2A context id we set as the source chat_id.  Normal
+        gateway replies also carry the triggering A2A task id in ``reply_to``
+        or ``metadata['reply_to_message_id']``; resolve that exact waiter so a
+        canceled task's late reply cannot satisfy a newer task in the same
+        context.  Synthetic sends without a reply anchor retain the context
+        FIFO fallback.
 
         The gateway marks final user-visible replies with ``metadata['notify']``
         (see ``_mark_notify_metadata`` in gateway.platforms.base — this is the
@@ -1593,9 +2124,27 @@ class A2AAdapter(BasePlatformAdapter):
         if not (metadata or {}).get("notify"):
             logger.debug("A2A: ignoring non-final send for context %s", chat_id)
             return SendResult(success=True, message_id=message_id)
-        if not self._resolve_oldest_for_context(chat_id, protocol.STATE_COMPLETED, content or ""):
+        task_anchor = str(
+            (metadata or {}).get("reply_to_message_id")
+            or reply_to
+            or ""
+        )
+        resolved = False
+        if task_anchor:
+            resolved = self._resolve_task(task_anchor, protocol.STATE_COMPLETED, content or "")
+        else:
+            resolved = self._resolve_oldest_for_context(
+                chat_id,
+                protocol.STATE_COMPLETED,
+                content or "",
+            )
+        if not resolved:
             # No waiter (e.g. a late chunk or out-of-band send) — drop it.
-            logger.debug("A2A: send() for context %s had no pending waiter", chat_id)
+            logger.debug(
+                "A2A: send() for context %s task %s had no pending waiter",
+                chat_id,
+                task_anchor or "[unanchored]",
+            )
         return SendResult(success=True, message_id=message_id)
 
     async def on_processing_complete(self, event: MessageEvent, outcome: ProcessingOutcome) -> None:
