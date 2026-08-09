@@ -133,7 +133,7 @@ jobs:
           test -f "$RUNNER_TEMP/osv-results.json"
 
       - name: Run Python static checks and tests
-        if: steps.classify.outputs.python == 'true'
+        if: steps.classify.outputs.python == 'true' && steps.classify.outputs.a2a_only != 'true'
         env:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""

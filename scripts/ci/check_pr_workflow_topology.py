@@ -3,7 +3,8 @@
 
 The mirror intentionally exposes one pull-request Actions lane and one stable
 required check context: CI / All required checks pass. This checker fails closed
-when another workflow grows a pull_request trigger or the required job is renamed.
+when another workflow grows a pull_request-capable trigger or the required job
+is renamed.
 """
 
 from __future__ import annotations
@@ -11,12 +12,117 @@ from __future__ import annotations
 import argparse
 import sys
 from pathlib import Path
-from typing import Any
 
 EXPECTED_PR_WORKFLOW = "ci.yml"
 EXPECTED_JOB_ID = "all-checks-pass"
 EXPECTED_JOB_NAME = "All required checks pass"
 EXPECTED_RUNNER = "ubuntu-latest"
+PR_CAPABLE_EVENTS = {"pull_request", "pull_request_target"}
+
+
+def _strip_comment(value: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, char in enumerate(value):
+        if char == "'" and not in_double:
+            in_single = not in_single
+        elif char == '"' and not in_single:
+            in_double = not in_double
+        elif char == "#" and not in_single and not in_double:
+            return value[:idx].rstrip()
+    return value.rstrip()
+
+
+def _unquote(value: str) -> str:
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+        return value[1:-1]
+    return value
+
+
+def _split_mapping_line(line: str) -> tuple[str, str] | None:
+    stripped = _strip_comment(line).strip()
+    if not stripped or stripped.startswith("#") or ":" not in stripped:
+        return None
+    key, value = stripped.split(":", 1)
+    return _unquote(key), value.strip()
+
+
+def _parse_inline_events(value: str) -> tuple[set[str], str | None]:
+    value = _strip_comment(value).strip()
+    if not value:
+        return set(), None
+    if value.startswith("["):
+        if not value.endswith("]"):
+            return set(), "malformed inline event list"
+        inner = value[1:-1].strip()
+        if not inner:
+            return set(), None
+        return {_unquote(item) for item in (part.strip() for part in inner.split(",")) if item}, None
+    if any(char in value for char in "[]{}"):
+        return set(), "malformed event trigger"
+    return {_unquote(value)}, None
+
+
+def _indent_width(value: str) -> int:
+    return len(value) - len(value.lstrip(" "))
+
+
+def _workflow_events(lines: list[str]) -> tuple[set[str], str | None]:
+    on_entries: list[tuple[int, str, int]] = []
+    for idx, raw in enumerate(lines):
+        if raw.startswith((" ", "\t")):
+            continue
+        parsed = _split_mapping_line(raw)
+        if parsed is None:
+            continue
+        key, value = parsed
+        if key == "on":
+            on_entries.append((idx, value, _indent_width(raw)))
+    if len(on_entries) > 1:
+        return set(), "duplicate top-level on trigger"
+    if not on_entries:
+        return set(), None
+
+    on_idx, on_value, on_indent = on_entries[0]
+    inline_events, error = _parse_inline_events(on_value)
+    if error:
+        return set(), error
+    events = set(inline_events)
+    on_start = on_idx + 1 if not inline_events else None
+    if on_start is None:
+        return events, None
+
+    event_indent: int | None = None
+    for raw in lines[on_start:]:
+        if "\t" in raw[: len(raw) - len(raw.lstrip())]:
+            return set(), "tabs are not supported in workflow triggers"
+        if raw and not raw.startswith((" ", "#")):
+            break
+        stripped_raw = _strip_comment(raw)
+        stripped = stripped_raw.strip()
+        if not stripped:
+            continue
+        indent = _indent_width(raw)
+        if indent <= on_indent:
+            break
+        if event_indent is None:
+            event_indent = indent
+        elif indent > event_indent:
+            continue
+        elif indent < event_indent:
+            return set(), "ambiguous event indentation"
+        if stripped.startswith("-"):
+            event = _unquote(stripped[1:].strip())
+            if event:
+                events.add(event)
+            continue
+        parsed = _split_mapping_line(stripped)
+        if parsed is None:
+            return set(), "malformed event mapping"
+        key, _value = parsed
+        events.add(key)
+    return events, None
 
 
 def _top_level_block(lines: list[str], key: str) -> list[str]:
@@ -37,16 +143,7 @@ def _top_level_block(lines: list[str], key: str) -> list[str]:
 
 
 def _event_names(lines: list[str]) -> set[str]:
-    on_block = _top_level_block(lines, "on")
-    events: set[str] = set()
-    for raw in on_block:
-        stripped = raw.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if not raw.startswith(" "):
-            events.add(stripped.strip("[]'\""))
-        elif raw.startswith("  ") and not raw.startswith("    "):
-            events.add(stripped.split(":", 1)[0].strip("- ' \""))
+    events, _error = _workflow_events(lines)
     return events
 
 
@@ -94,13 +191,16 @@ def check(root: Path) -> list[str]:
     pr_workflows: list[str] = []
     for workflow in workflows:
         lines = workflow.read_text(encoding="utf-8").splitlines()
-        events = _event_names(lines)
-        if "pull_request" in events or "pull_request_target" in events:
+        events, event_error = _workflow_events(lines)
+        if event_error:
+            errors.append(f"{workflow}: could not parse workflow trigger: {event_error}")
+            continue
+        if events & PR_CAPABLE_EVENTS:
             pr_workflows.append(workflow.name)
 
     if pr_workflows != [EXPECTED_PR_WORKFLOW]:
         errors.append(
-            "expected exactly one pull_request workflow "
+            "expected exactly one pull_request-capable workflow "
             f"[{EXPECTED_PR_WORKFLOW!r}], found {pr_workflows!r}"
         )
 
@@ -151,7 +251,7 @@ def main(argv: list[str] | None = None) -> int:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)
         return 1
-    print("PR workflow topology OK: one pull_request workflow, one ubuntu-latest required job")
+    print("PR workflow topology OK: one pull_request-capable workflow, one ubuntu-latest required job")
     return 0
 
 

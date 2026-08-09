@@ -75,4 +75,4 @@ jobs:
 
     errors = _mod.check(tmp_path)
 
-    assert any("expected exactly one pull_request workflow" in error for error in errors)
+    assert any("expected exactly one pull_request-capable workflow" in error for error in errors)

@@ -17,6 +17,8 @@ Lanes:
 * ``npm_lock``    — semantic package-lock.json diff PR comment.
 * ``mcp_catalog`` — bundled MCP catalog / installer review.
 * ``a2a``         — focused A2A plugin validation folded into the mirror gate.
+* ``a2a_only``    — changed paths are safe to cover with the focused A2A lane
+                   instead of the full Python suite.
 
 Docker is not a lane — it builds on push-to-main and release only,
 never per-PR.
@@ -33,12 +35,17 @@ must never skip one a change could break:
   or a frontend-only package; an unrecognized path keeps it on.
 * ``skills/`` (incl. ``SKILL.md``) is python-relevant — the skill-doc tests
   read that tree, so a doc-looking edit can still break Python.
+* ``a2a_only`` is an allowlist: every changed record must be a modified/added
+  A2A-owned implementation, test, or doc path. Renames, deletes, workflow,
+  shared-core, dependency, lockfile, and unclassified changes fall back to the
+  broad Python suite.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 
 _FRONTEND = ("ui-tui/", "web/", "apps/")  # TS typecheck-matrix packages
@@ -80,6 +87,81 @@ _A2A_FILES = {
     "website/docs/user-guide/messaging/a2a.md",
     ".github/workflows/a2a-plugin.yml",
 }
+_A2A_ONLY_FILES = _A2A_FILES - {".github/workflows/a2a-plugin.yml"}
+_A2A_ONLY_STATUSES = {"", "added", "modified", "changed"}
+_CHANGE_STATUSES = _A2A_ONLY_STATUSES | {"removed", "renamed", "copied", "unchanged"}
+_AMBIGUOUS_STATUS = "__ambiguous__"
+_A2A_BROAD_FALLBACK_TOKEN_PREFIXES = (
+    "auth",
+    "authoriz",
+    "allowlist",
+    "build",
+    "cert",
+    "ci",
+    "contract",
+    "credential",
+    "crypto",
+    "dependenc",
+    "denylist",
+    "generated",
+    "hmac",
+    "identity",
+    "jwt",
+    "oauth",
+    "oidc",
+    "openapi",
+    "packag",
+    "permission",
+    "policy",
+    "principal",
+    "rbac",
+    "schema",
+    "secret",
+    "security",
+    "session",
+    "signature",
+    "signing",
+    "ssrf",
+    "tls",
+    "token",
+    "trust",
+    "workflow",
+)
+_A2A_BROAD_FALLBACK_TOKENS = {
+    "acl",
+    "cipher",
+    "cookie",
+    "key",
+    "keys",
+    "scope",
+    "scopes",
+    "sign",
+    "signer",
+}
+
+
+def _change_record(raw: str) -> tuple[str, str, str]:
+    """Return ``(status, path, previous_path)`` for a classifier input line.
+
+    The detect-changes action passes TSV records from GitHub's compare API:
+    ``status<TAB>filename<TAB>previous_filename``.  Plain path lines remain
+    supported for local use and older tests.
+    """
+    value = raw.rstrip("\r\n")
+    if "\t" not in value:
+        return "", value.strip(), ""
+
+    parts = value.split("\t")
+    status = parts[0].strip()
+    path = parts[1].strip() if len(parts) >= 2 else ""
+    previous = parts[2].strip() if len(parts) >= 3 else ""
+    if len(parts) == 3 and status in _CHANGE_STATUSES:
+        return status, path, previous
+    return _AMBIGUOUS_STATUS, path, previous
+
+
+def _record_paths(record: tuple[str, str, str]) -> tuple[str, ...]:
+    return tuple(p for p in (record[1], record[2]) if p)
 
 def _is_docs(p: str) -> bool:
     if p.startswith(("skills/", "optional-skills/")):
@@ -103,6 +185,36 @@ def _is_a2a(p: str) -> bool:
     return p.startswith(_A2A_PATHS) or p in _A2A_FILES
 
 
+def _touches_a2a(record: tuple[str, str, str]) -> bool:
+    return _is_a2a(record[1]) or _is_a2a(record[2])
+
+
+def _is_a2a_broad_fallback_path(p: str) -> bool:
+    """Return True for A2A paths too risky for the narrow validation lane."""
+    if not p.startswith(_A2A_PATHS):
+        return False
+    tokens = [token for token in re.split(r"[^a-z0-9]+", p.lower()) if token]
+    return any(token in _A2A_BROAD_FALLBACK_TOKENS for token in tokens) or any(
+        token.startswith(prefix)
+        for token in tokens
+        for prefix in _A2A_BROAD_FALLBACK_TOKEN_PREFIXES
+    )
+
+
+def _is_a2a_only_path(p: str) -> bool:
+    return (p.startswith(_A2A_PATHS) and not _is_a2a_broad_fallback_path(p)) or p in _A2A_ONLY_FILES
+
+
+def _is_a2a_only_change(record: tuple[str, str, str]) -> bool:
+    status, path, previous = record
+    return status in _A2A_ONLY_STATUSES and not previous and _is_a2a_only_path(path)
+
+
+def _requires_broad_python(record: tuple[str, str, str]) -> bool:
+    status, _path, previous = record
+    return status == _AMBIGUOUS_STATUS or status not in _A2A_ONLY_STATUSES or bool(previous)
+
+
 def _is_ci_review(p: str) -> bool:
     if p in _CI_REVIEW_FILES or p.startswith(_CI_REVIEW_PATHS):
         return True
@@ -113,14 +225,26 @@ def _is_ci_review(p: str) -> bool:
 
 def ci_review_files(files: list[str]) -> list[str]:
     """Return the CI-sensitive paths that need maintainer review."""
-    return sorted({f.strip() for f in files if f.strip() and _is_ci_review(f.strip())})
+    return sorted({
+        path
+        for record in (_change_record(f) for f in files if f.strip())
+        for path in _record_paths(record)
+        if _is_ci_review(path)
+    })
 
 
 def classify(files: list[str]) -> dict[str, bool]:
     """Map changed paths to ``{lane: should_run}``."""
-    files = [f.strip() for f in files if f.strip()]
+    records = [_change_record(f) for f in files if f.strip()]
+    files = [path for record in records for path in _record_paths(record)]
+    a2a_only = bool(records) and all(_is_a2a_only_change(record) for record in records)
     ret = {
-        "python": any(not _py_irrelevant(f) for f in files),
+        "python": (not a2a_only)
+        and (
+            any(_requires_broad_python(record) for record in records)
+            or any(_is_a2a_broad_fallback_path(f) for f in files)
+            or any(not _py_irrelevant(f) for f in files)
+        ),
         "docker_meta":  any(f.startswith(_DOCKER_META) for f in files),
         "frontend": any(f.startswith(_FRONTEND) or f in _ROOT_NPM for f in files),
         "site": any(f.startswith(_SITE) for f in files),
@@ -128,7 +252,8 @@ def classify(files: list[str]) -> dict[str, bool]:
         "deps": any(f == "pyproject.toml" for f in files),
         "npm_lock": any(f.split("/")[-1] == "package-lock.json" for f in files),
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),
-        "a2a": any(_is_a2a(f) for f in files),
+        "a2a": any(_touches_a2a(record) for record in records),
+        "a2a_only": a2a_only,
         "ci_review": any(_is_ci_review(f) for f in files),
     }
     if not files:
@@ -140,6 +265,7 @@ def classify(files: list[str]) -> dict[str, bool]:
         ret["deps"] = True
         ret["npm_lock"] = True
         ret["a2a"] = True
+        ret["a2a_only"] = False
         ret["ci_review"] = True
 
         # explicitly skip mcp catalog here. it's not needed unless those files are modified.

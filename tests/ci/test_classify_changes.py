@@ -31,11 +31,12 @@ DEFAULT = {
     "npm_lock": True,
     "mcp_catalog": False,
     "a2a": True,
+    "a2a_only": False,
     "ci_review": True,
 }
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, a2a=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
+def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, a2a=False, a2a_only=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
     return {
         "python": python,
         "frontend": frontend,
@@ -46,6 +47,7 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm
         "npm_lock": npm_lock,
         "mcp_catalog": mcp_catalog,
         "a2a": a2a,
+        "a2a_only": a2a_only,
         "ci_review": ci_review,
     }
 
@@ -80,13 +82,167 @@ CASES = {
         ["hermes_cli/mcp_catalog.py"],
         _lanes(python=True, scan=True, mcp_catalog=True),
     ),
-    "a2a plugin source → a2a validation": (
+    "a2a plugin source → focused a2a validation, not broad python": (
         ["plugins/platforms/a2a/protocol.py"],
-        _lanes(python=True, scan=True, a2a=True),
+        _lanes(scan=True, a2a=True, a2a_only=True),
+    ),
+    "a2a modified tsv → focused a2a validation": (
+        ["modified\tplugins/platforms/a2a/protocol.py\t"],
+        _lanes(scan=True, a2a=True, a2a_only=True),
+    ),
+    "a2a added tsv → focused a2a validation": (
+        ["added\tplugins/platforms/a2a/new_helper.py\t"],
+        _lanes(scan=True, a2a=True, a2a_only=True),
     ),
     "a2a docs → site + a2a validation": (
         ["website/docs/user-guide/messaging/a2a.md"],
-        _lanes(site=True, a2a=True),
+        _lanes(site=True, a2a=True, a2a_only=True),
+    ),
+    "a2a implementation+tests+docs → focused a2a validation": (
+        [
+            "plugins/platforms/a2a/adapter.py",
+            "plugins/platforms/a2a/protocol.py",
+            "plugins/platforms/a2a/tools.py",
+            "tests/plugins/test_a2a_plugin.py",
+            "tests/plugins/test_a2a_phase23.py",
+            "website/docs/user-guide/messaging/a2a.md",
+        ],
+        _lanes(site=True, scan=True, a2a=True, a2a_only=True),
+    ),
+    "a2a test change → focused a2a validation": (
+        ["tests/plugins/test_a2a_phase23.py"],
+        _lanes(scan=True, a2a=True, a2a_only=True),
+    ),
+    "shared conftest → broad python fallback": (
+        ["tests/conftest.py"],
+        _lanes(python=True, scan=True),
+    ),
+    "shared gateway import path → broad python fallback": (
+        ["gateway/config.py"],
+        _lanes(python=True, scan=True),
+    ),
+    "mixed a2a + shared core → broad python fallback plus a2a": (
+        ["plugins/platforms/a2a/protocol.py", "gateway/platforms/base.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a security module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/security.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a security docs → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/security.md\t"],
+        _lanes(python=True, a2a=True),
+    ),
+    "future a2a auth module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/auth_policy.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a oauth module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/oauth.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a token verifier → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/token_verifier.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a hmac signer → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/hmac_signer.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a crypto keys → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/crypto_keys.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a policy module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/policy_rules.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a schema module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/schema.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a openapi module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/openapi_client.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future a2a contract module → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/contract.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future generated a2a path → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/generated/client.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "benign a2a tokenized non-risk implementation stays focused": (
+        ["modified\tplugins/platforms/a2a/context_menu.py\t"],
+        _lanes(scan=True, a2a=True, a2a_only=True),
+    ),
+    "benign a2a substring does not trip tiny token match": (
+        ["modified\tplugins/platforms/a2a/keynote_helper.py\t"],
+        _lanes(scan=True, a2a=True, a2a_only=True),
+    ),
+    "future a2a ci-sensitive path → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/ci_workflow.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future previous a2a auth path → broad python fallback plus a2a": (
+        ["renamed\tplugins/platforms/a2a/protocol.py\tplugins/platforms/a2a/auth_policy.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "future previous a2a oidc session path → broad python fallback plus a2a": (
+        ["renamed\tplugins/platforms/a2a/protocol.py\tplugins/platforms/a2a/oidc_session.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "mixed benign and risky a2a paths → broad python fallback plus a2a": (
+        [
+            "modified\tplugins/platforms/a2a/protocol.py\t",
+            "modified\tplugins/platforms/a2a/security.py\t",
+        ],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a file deletion metadata → broad python fallback plus a2a": (
+        ["removed\tplugins/platforms/a2a/protocol.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a file rename metadata → broad python fallback plus a2a": (
+        ["renamed\tplugins/platforms/a2a/protocol_v2.py\tplugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a python renamed to docs → broad python fallback plus a2a": (
+        ["renamed\tdocs/a2a_protocol.md\tplugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "a2a docs renamed to unrelated prose → broad python fallback plus a2a": (
+        ["renamed\tREADME.md\twebsite/docs/user-guide/messaging/a2a.md"],
+        _lanes(python=True, site=True, a2a=True),
+    ),
+    "docs deletion metadata → broad python fallback": (
+        ["removed\tdocs/guide.md\t"],
+        _lanes(python=True),
+    ),
+    "python deletion metadata → broad python fallback": (
+        ["removed\trun_agent.py\t"],
+        _lanes(python=True, scan=True),
+    ),
+    "copied a2a source metadata → broad python fallback plus a2a": (
+        ["copied\tplugins/platforms/a2a/protocol_copy.py\tplugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "unknown status tsv → broad python fallback plus a2a": (
+        ["frobnicated\tplugins/platforms/a2a/protocol.py\t"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "malformed status tsv → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/protocol.py"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "modified tsv with previous filename → broad python fallback plus a2a": (
+        ["modified\tplugins/platforms/a2a/protocol.py\tdocs/old_protocol.md"],
+        _lanes(python=True, scan=True, a2a=True),
+    ),
+    "workflow renamed out → ci_review and broad python fallback": (
+        ["renamed\tREADME.md\t.github/workflows/ci.yml"],
+        _lanes(python=True, ci_review=True),
     ),
     # CI-sensitive files require explicit review label.
     "eslint config → ci_review": (
@@ -161,4 +317,14 @@ def test_ci_review_files_returns_only_sensitive_paths_sorted_and_unique():
     ]) == [
         ".github/workflows/ci.yml",
         "apps/desktop/eslint.config.mjs",
+    ]
+
+
+def test_ci_review_files_includes_sensitive_previous_filename():
+    assert ci_review_files([
+        "renamed\tREADME.md\t.github/workflows/ci.yml",
+        "renamed\tdocs/action.md\t.github/actions/detect-changes/action.yml",
+    ]) == [
+        ".github/actions/detect-changes/action.yml",
+        ".github/workflows/ci.yml",
     ]

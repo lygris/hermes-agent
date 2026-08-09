@@ -1,9 +1,9 @@
 name: Detect affected areas
 description: >-
   Classify a PR's changed files into CI work lanes (python, frontend, site,
-  scan, deps, mcp_catalog) so the orchestrator can conditionally call only
-  the validation a PR can affect. Outputs fail open (everything "true") when
-  the diff cannot be computed.
+  scan, deps, mcp_catalog, a2a, a2a_only) so the orchestrator can
+  conditionally call only the validation a PR can affect. Outputs fail open
+  (everything broad "true") when the diff cannot be computed.
 
 inputs:
   github-token:
@@ -39,6 +39,9 @@ outputs:
   a2a:
     description: Run focused A2A plugin validation inside the consolidated PR gate.
     value: ${{ steps.classify.outputs.a2a }}
+  a2a_only:
+    description: A2A allowlisted change set safe to skip the broad Python suite.
+    value: ${{ steps.classify.outputs.a2a_only }}
   ci_review:
     description: Require CI-sensitive file review label.
     value: ${{ steps.classify.outputs.ci_review }}
@@ -84,13 +87,17 @@ runs:
           # after the first carry `files: null` — bare `.files[]` makes jq
           # die with "cannot iterate over: null", which fails every retry
           # and forces the fail-open path (seen on stacked PRs). The full
-          # file list (up to the API's 300-file cap) is on page one.
+          # file list (up to the API's 300-file cap) is on page one. Include
+          # status and previous_filename so the classifier can conservatively
+          # fall back on renames/deletes instead of treating them as safe
+          # A2A-only modifications. If we appear to hit the 300-file compare
+          # cap, fail open; an incomplete file list is ambiguous.
           CHANGED=""
           for i in 1 2 3; do
             if CHANGED="$(gh api \
               --paginate \
               "repos/${REPO}/compare/${BASE_SHA}...${HEAD_SHA}" \
-              --jq '.files[]?.filename')"; then
+              --jq '.files[]? | [.status, .filename, (.previous_filename // "")] | @tsv')"; then
               break
             fi
             if [ "$i" = 3 ]; then
@@ -101,6 +108,10 @@ runs:
             echo "::warning::compare API failed (attempt $i); retrying in 10s"
             sleep 10
           done
+          if [ -n "$CHANGED" ] && [ "$(printf '%s\n' "$CHANGED" | wc -l | tr -d ' ')" -ge 300 ]; then
+            echo "::warning::compare API returned at least 300 files — failing open (all lanes run)"
+            CHANGED=""
+          fi
         fi
 
         echo "Changed files:"
