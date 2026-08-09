@@ -21,7 +21,7 @@ def _write_workflow(root: Path, name: str, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
-def test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path: Path) -> None:
+def test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path: Path) -> None:
     _write_workflow(
         tmp_path,
         "ci.yml",
@@ -32,7 +32,7 @@ on:
 jobs:
   all-checks-pass:
     name: All required checks pass
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
     steps:
       - run: echo ok
 """,
@@ -57,7 +57,7 @@ jobs:
 
 
 def test_private_mirror_topology_rejects_second_pr_workflow(tmp_path: Path) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -105,7 +105,7 @@ def test_private_mirror_topology_rejects_duplicate_pr_capable_trigger_shapes(
     tmp_path: Path,
     trigger: str,
 ) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -137,7 +137,7 @@ def test_private_mirror_topology_ignores_non_pr_trigger_text(
     tmp_path: Path,
     trigger: str,
 ) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -156,7 +156,7 @@ jobs:
 
 
 def test_private_mirror_topology_fails_closed_on_duplicate_top_level_on(tmp_path: Path) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -178,7 +178,7 @@ jobs:
 
 
 def test_private_mirror_topology_ignores_nested_on_text(tmp_path: Path) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -198,7 +198,7 @@ jobs:
 
 
 def test_private_mirror_topology_fails_closed_on_malformed_trigger_yaml(tmp_path: Path) -> None:
-    test_private_mirror_topology_accepts_one_required_ubuntu_job(tmp_path)
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
     _write_workflow(
         tmp_path,
         "extra.yml",
@@ -229,7 +229,7 @@ on:
 jobs:
   all-checks-pass:
     name: Renamed gate
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
     steps:
       - run: echo ok
 """,
@@ -238,3 +238,78 @@ jobs:
     errors = _mod.check(tmp_path)
 
     assert any("required job name must be 'All required checks pass'" in error for error in errors)
+
+
+@pytest.mark.parametrize(
+    ("runner", "expected"),
+    [
+        ("ubuntu-latest", "found None"),
+        ("[self-hosted, Linux, X64, ai-ml]", "found ['self-hosted', 'Linux', 'X64', 'ai-ml']"),
+        (
+            "[self-hosted, Linux, X64, ai-ml, docker-build]",
+            "found ['self-hosted', 'Linux', 'X64', 'ai-ml', 'docker-build']",
+        ),
+        (
+            "[self-hosted, Linux, X64, ai-ml, generic-build, nesseth-org]",
+            "found ['self-hosted', 'Linux', 'X64', 'ai-ml', 'generic-build', 'nesseth-org']",
+        ),
+        ("${{ matrix.os }}", "found None"),
+    ],
+)
+def test_private_mirror_topology_rejects_runner_selector_drift(
+    tmp_path: Path,
+    runner: str,
+    expected: str,
+) -> None:
+    _write_workflow(
+        tmp_path,
+        "ci.yml",
+        f"""
+name: CI
+on:
+  pull_request:
+jobs:
+  all-checks-pass:
+    name: All required checks pass
+    runs-on: {runner}
+    steps:
+      - run: echo ok
+""",
+    )
+
+    errors = _mod.check(tmp_path)
+
+    assert any(
+        "required job must run on [self-hosted, Linux, X64, ai-ml, generic-build]" in error
+        for error in errors
+    )
+    assert any(expected in error for error in errors)
+
+
+def test_private_mirror_topology_rejects_runner_matrix_strategy(tmp_path: Path) -> None:
+    _write_workflow(
+        tmp_path,
+        "ci.yml",
+        """
+name: CI
+on:
+  pull_request:
+jobs:
+  all-checks-pass:
+    name: All required checks pass
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [self-hosted, ubuntu-latest]
+    steps:
+      - run: echo ok
+""",
+    )
+
+    errors = _mod.check(tmp_path)
+
+    assert any(
+        "required job must run on [self-hosted, Linux, X64, ai-ml, generic-build]" in error
+        for error in errors
+    )
+    assert any("required PR job must not define a matrix strategy" in error for error in errors)

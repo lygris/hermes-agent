@@ -30,7 +30,7 @@ on:
 jobs:
   all-checks-pass:
     name: All required checks pass
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
     steps:
       - run: echo ok
 """,

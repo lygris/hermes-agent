@@ -16,7 +16,8 @@ from pathlib import Path
 EXPECTED_PR_WORKFLOW = "ci.yml"
 EXPECTED_JOB_ID = "all-checks-pass"
 EXPECTED_JOB_NAME = "All required checks pass"
-EXPECTED_RUNNER = "ubuntu-latest"
+EXPECTED_RUNNER = ["self-hosted", "Linux", "X64", "ai-ml", "generic-build"]
+EXPECTED_RUNNER_TEXT = "[self-hosted, Linux, X64, ai-ml, generic-build]"
 PR_CAPABLE_EVENTS = {"pull_request", "pull_request_target"}
 
 
@@ -181,6 +182,21 @@ def _scalar_from_block(block: list[str], key: str) -> str | None:
     return None
 
 
+def _inline_list_from_block(block: list[str], key: str) -> list[str] | None:
+    prefix = f"    {key}:"
+    for line in block:
+        if not line.startswith(prefix):
+            continue
+        value = _strip_comment(line.split(":", 1)[1]).strip()
+        if not value.startswith("[") or not value.endswith("]"):
+            return None
+        inner = value[1:-1].strip()
+        if not inner:
+            return []
+        return [_unquote(part.strip()) for part in inner.split(",") if part.strip()]
+    return None
+
+
 def check(root: Path) -> list[str]:
     workflows_dir = root / ".github" / "workflows"
     errors: list[str] = []
@@ -224,7 +240,7 @@ def check(root: Path) -> list[str]:
         return errors
 
     job_name = _scalar_from_block(job, "name")
-    runner = _scalar_from_block(job, "runs-on")
+    runner = _inline_list_from_block(job, "runs-on")
     if job_name != EXPECTED_JOB_NAME:
         errors.append(
             f"{ci_path}: required job name must be {EXPECTED_JOB_NAME!r}, "
@@ -232,7 +248,7 @@ def check(root: Path) -> list[str]:
         )
     if runner != EXPECTED_RUNNER:
         errors.append(
-            f"{ci_path}: required job must run on {EXPECTED_RUNNER!r}, "
+            f"{ci_path}: required job must run on {EXPECTED_RUNNER_TEXT}, "
             f"found {runner!r}"
         )
     if any(line.startswith("    strategy:") for line in job):
@@ -251,7 +267,10 @@ def main(argv: list[str] | None = None) -> int:
         for error in errors:
             print(f"::error::{error}", file=sys.stderr)
         return 1
-    print("PR workflow topology OK: one pull_request-capable workflow, one ubuntu-latest required job")
+    print(
+        "PR workflow topology OK: one pull_request-capable workflow, "
+        f"one self-hosted required job on {EXPECTED_RUNNER_TEXT}"
+    )
     return 0
 
 

@@ -21,3 +21,12 @@ def test_docs_site_workflow_installs_required_npm_engine() -> None:
 
     assert "node-version: 22" in workflow
     assert "npm install -g npm@11.17.0" in workflow
+
+
+def test_ci_workflow_installs_actionlint_without_go_toolchain() -> None:
+    workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+
+    assert "go install \"github.com/rhysd/actionlint" not in workflow
+    assert "actionlint_${ACTIONLINT_VERSION#v}_linux_amd64.tar.gz" in workflow
+    assert "ACTIONLINT_SHA256:" in workflow
+    assert "sha256sum -c -" in workflow
