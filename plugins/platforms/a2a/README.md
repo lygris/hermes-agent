@@ -13,12 +13,12 @@ hermes gateway setup      # pick A2A, or:
 
 ```yaml
 # ~/.hermes/config.yaml
-gateway:
-  platforms:
-    a2a:
-      enabled: true
-      extra:
-        port: 9900
+platforms:
+  a2a:
+    enabled: true
+    extra:
+      port: 9900
+      push_retry_min_horizon_seconds: 900
 
 # peers you want to call (outbound):
 a2a_agents:
@@ -137,5 +137,15 @@ files, and inline+file ambiguity reject auth and keep remote bind closed.
 `A2A_SERVED_AGENTS_FILE` is not a secret file, but it has the same 64 KiB
 regular-file and UTF-8 bounds and must contain JSON. It is deliberately ignored
 when explicit served-agent config is present.
+
+## Non-env config
+
+Some A2A settings are source-owned runtime config, not environment variables.
+Put them under `platforms.a2a.extra` in `config.yaml`; they are intentionally
+not listed in the plugin manifest's `requires_env` or `optional_env` sections.
+
+| Config path | Default | Range | Meaning |
+|---|---:|---:|---|
+| `platforms.a2a.extra.push_retry_min_horizon_seconds` | `900` | `900`-`86400` | Minimum bounded retry horizon for failed A2A push callbacks. Lower values clamp to 15 minutes; higher values clamp to 24 hours. |
 
 See `DESIGN.md` for architecture and the requirement-tracing table.

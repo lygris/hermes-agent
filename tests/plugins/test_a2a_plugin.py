@@ -22,11 +22,16 @@ import urllib.error
 import urllib.request
 from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 from plugins.platforms.a2a import protocol, security, tools
+
+
+PLUGIN_DIR = Path(__file__).resolve().parents[2] / "plugins" / "platforms" / "a2a"
 
 
 def _free_port() -> int:
@@ -35,6 +40,32 @@ def _free_port() -> int:
     port = s.getsockname()[1]
     s.close()
     return port
+
+
+class TestManifestConfigContract:
+    def test_manifest_env_entries_are_environment_variable_names(self):
+        from hermes_cli.config import _ENV_VAR_NAME_RE
+
+        manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+        entries = list(manifest.get("requires_env") or [])
+        entries.extend(manifest.get("optional_env") or [])
+
+        names = [entry if isinstance(entry, str) else entry.get("name") for entry in entries]
+        assert names
+        assert all(_ENV_VAR_NAME_RE.fullmatch(name or "") for name in names)
+
+    def test_push_retry_horizon_config_is_not_registered_as_env_var(self):
+        from hermes_cli.config import OPTIONAL_ENV_VARS
+
+        dotted_config_path = "platforms.a2a.extra.push_retry_min_horizon_seconds"
+
+        manifest = yaml.safe_load((PLUGIN_DIR / "plugin.yaml").read_text(encoding="utf-8"))
+        entries = list(manifest.get("requires_env") or [])
+        entries.extend(manifest.get("optional_env") or [])
+        names = {entry if isinstance(entry, str) else entry.get("name") for entry in entries}
+
+        assert dotted_config_path not in names
+        assert dotted_config_path not in OPTIONAL_ENV_VARS
 
 
 # --------------------------------------------------------------------------

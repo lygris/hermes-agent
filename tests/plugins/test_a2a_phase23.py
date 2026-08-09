@@ -1421,6 +1421,86 @@ class TestTaskStore:
         assert restarted.get_push_config("task-consume", cfg["configId"]) is None
         assert restarted.due_push_outbox(limit=10) == []
 
+    def test_push_retry_horizon_exceeds_old_one_minute_window(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("A2A_TASK_STORE_PATH", str(tmp_path / "tasks.sqlite3"))
+        store = protocol.TaskStore(push_retry_min_horizon_seconds=15 * 60)
+        store.create("task-slow", "ctx-slow", "peer")
+        store.set_push_config("task-slow", "https://example.com/callback")
+        store.create_push_outbox(
+            "task-slow",
+            protocol.status_update("task-slow", "ctx-slow", protocol.STATE_COMPLETED),
+        )
+
+        retry_at = time.time()
+        for attempt in range(5):
+            claimed = store.due_push_outbox(now=retry_at, limit=1)[0]
+            assert store.record_push_attempt(
+                claimed["id"], success=False, error=f"offline {attempt}", claim_owner=claimed["claim_owner"]
+            ) is True
+            retry_at = claimed["next_attempt_at"] + protocol.TaskStore._push_retry_delay(attempt + 1) + 0.01
+
+        con = sqlite3.connect(tmp_path / "tasks.sqlite3")
+        try:
+            row = con.execute(
+                "SELECT delivery_state, attempts, config_url FROM a2a_push_outbox"
+            ).fetchone()
+        finally:
+            con.close()
+        assert row[0] == "pending"
+        assert row[1] == 5
+        assert row[2] == "https://example.com/callback"
+        assert store.get_push_config("task-slow") is not None
+
+    def test_push_retry_survives_restart_and_delivers_exact_persisted_config_once(self, monkeypatch, tmp_path):
+        monkeypatch.setenv("A2A_TASK_STORE_PATH", str(tmp_path / "tasks.sqlite3"))
+        store = protocol.TaskStore(push_retry_min_horizon_seconds=15 * 60)
+        store.create("task-restart", "ctx-restart", "peer")
+        cfg = store.set_push_config("task-restart", "https://example.com/callback")
+        store.create_push_outbox(
+            "task-restart",
+            protocol.status_update("task-restart", "ctx-restart", protocol.STATE_COMPLETED),
+        )
+        first = store.due_push_outbox(limit=1)[0]
+        assert store.record_push_attempt(
+            first["id"], success=False, error="receiver down", claim_owner=first["claim_owner"]
+        ) is True
+
+        restarted = protocol.TaskStore(push_retry_min_horizon_seconds=15 * 60)
+        due_after_restart = restarted.due_push_outbox(now=first["next_attempt_at"] + 3, limit=1)
+        assert len(due_after_restart) == 1
+        claimed = due_after_restart[0]
+        assert claimed["config_id"] == cfg["configId"]
+        assert claimed["config_version"] == cfg["version"]
+        assert claimed["config_url"] == "https://example.com/callback"
+
+        assert restarted.record_push_attempt(
+            claimed["id"], success=True, claim_owner=claimed["claim_owner"]
+        ) is True
+        assert restarted.get_push_config("task-restart", cfg["configId"]) is None
+        assert restarted.due_push_outbox(now=first["next_attempt_at"] + 1000, limit=10) == []
+
+        con = sqlite3.connect(tmp_path / "tasks.sqlite3")
+        try:
+            row = con.execute(
+                "SELECT delivery_state, attempts, config_id, config_version FROM a2a_push_outbox"
+            ).fetchone()
+        finally:
+            con.close()
+        assert row == ("delivered", 2, cfg["configId"], cfg["version"])
+
+    def test_adapter_validates_source_owned_push_retry_horizon_setting(self, tmp_path):
+        from gateway.config import PlatformConfig
+        from plugins.platforms.a2a.adapter import A2AAdapter
+
+        low = A2AAdapter(PlatformConfig(enabled=True, extra={"push_retry_min_horizon_seconds": 60}))
+        assert low.push_retry_min_horizon_seconds == 15 * 60
+        assert low.tasks._push_max_attempts == protocol.TaskStore._push_attempts_for_horizon(15 * 60)
+        assert low.tasks.push_retry_horizon_seconds(low.tasks._push_max_attempts) >= 15 * 60
+
+        high = A2AAdapter(PlatformConfig(enabled=True, extra={"push_retry_min_horizon_seconds": 99_999_999}))
+        assert high.push_retry_min_horizon_seconds == 24 * 60 * 60
+        assert high.tasks.push_retry_horizon_seconds(high.tasks._push_max_attempts) >= 24 * 60 * 60
+
     def test_replacing_or_deleting_push_config_supersedes_queued_rows(self, monkeypatch, tmp_path):
         monkeypatch.setenv("A2A_TASK_STORE_PATH", str(tmp_path / "tasks.sqlite3"))
         store = protocol.TaskStore()
@@ -1454,7 +1534,7 @@ class TestTaskStore:
             protocol.status_update("task-dead", "ctx-dead", protocol.STATE_FAILED),
         )
 
-        for attempt in range(protocol.TaskStore._PUSH_MAX_ATTEMPTS):
+        for attempt in range(store._push_max_attempts):
             claimed = store.due_push_outbox(now=time.time() + 1000, limit=1)[0]
             assert store.record_push_attempt(
                 claimed["id"], success=False, error=f"fail {attempt}", claim_owner=claimed["claim_owner"]
@@ -1470,6 +1550,7 @@ class TestTaskStore:
         assert row == ("failed", "")
         assert store.get_push_config("task-dead") is None
         assert store.due_push_outbox(now=time.time() + 1000, limit=10) == []
+        assert store._push_max_attempts < 500
 
     def test_cancel_terminal_transition_delivers_one_signed_callback(self, monkeypatch, tmp_path):
         from plugins.platforms.a2a.adapter import A2AAdapter

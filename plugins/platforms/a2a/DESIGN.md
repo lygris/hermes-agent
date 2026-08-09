@@ -86,7 +86,10 @@ Peers resolved from `config.yaml` → `a2a_agents`, or a direct URL.
   signed (`X-A2A-Signature`, secret `A2A_PUSH_SECRET` falling back to the
   bearer token), with SSRF-guarded callback URLs. Push configs are consumed only
   after a successful 2xx delivery, so transport/HTTP/signature failures retain
-  the config for bounded retry/recovery.
+  the config for bounded retry/recovery. The bounded retry horizon is configured
+  through `platforms.a2a.extra.push_retry_min_horizon_seconds` in `config.yaml`
+  (default 900 seconds, clamped to 900-86400 seconds); it is source-owned
+  runtime config, not an environment variable manifest entry.
 
 ## v1.0 wire format notes
 - Task states / roles are SCREAMING_SNAKE_CASE (TASK_STATE_*, ROLE_*).
@@ -173,6 +176,7 @@ them (#11025 requirement). The `a2a_history` tool recalls them by context id.
 | #25176, #689 | Agent↔agent messaging across machines | client tools + inbound adapter |
 | #7517 et al. | Multi-peer orchestration | `a2a_orchestrate` |
 | Container profile routing | Source-owned served-profile file | `A2A_SERVED_AGENTS_FILE`, `adapter._load_served_agents_file` |
+| Push retry recovery | Source-owned retry horizon config | `platforms.a2a.extra.push_retry_min_horizon_seconds`, `protocol.TaskStore._validated_push_retry_horizon` |
 
 ## Deliberately out of scope (future, not this pass)
 - **a2a-sdk / gRPC + HTTP+JSON bindings.** Only the JSONRPC binding is

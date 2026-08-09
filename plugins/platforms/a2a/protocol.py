@@ -604,15 +604,59 @@ class TaskStore:
 
     _MAX_TERMINAL = 500
     _SCHEMA_VERSION = 2
-    _PUSH_MAX_ATTEMPTS = 5
+    _PUSH_RETRY_BASE_DELAY_SECONDS = 2.0
+    _PUSH_RETRY_MAX_DELAY_SECONDS = 300.0
+    _PUSH_RETRY_EXPONENT_CAP = 9
+    _PUSH_RETRY_MIN_HORIZON_SECONDS = 15 * 60
+    _PUSH_RETRY_MAX_HORIZON_SECONDS = 24 * 60 * 60
     _PUSH_CLAIM_TTL = 90.0
     _LEASE_TTL = 90
+    _PUSH_MAX_ATTEMPTS = 11
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    @classmethod
+    def _push_retry_delay(cls, attempts: int) -> float:
+        return min(
+            cls._PUSH_RETRY_MAX_DELAY_SECONDS,
+            cls._PUSH_RETRY_BASE_DELAY_SECONDS ** min(max(0, int(attempts)), cls._PUSH_RETRY_EXPONENT_CAP),
+        )
+
+    @classmethod
+    def _push_attempts_for_horizon(cls, horizon_seconds: float) -> int:
+        elapsed = 0.0
+        attempts = 1  # first delivery attempt is immediate at enqueue time
+        while elapsed < horizon_seconds:
+            elapsed += cls._push_retry_delay(attempts)
+            attempts += 1
+        return attempts
+
+    @classmethod
+    def _validated_push_retry_horizon(cls, value: float | int | str | None = None) -> float:
+        try:
+            requested = float(value) if value is not None else cls._PUSH_RETRY_MIN_HORIZON_SECONDS
+        except (TypeError, ValueError):
+            requested = cls._PUSH_RETRY_MIN_HORIZON_SECONDS
+        return min(
+            cls._PUSH_RETRY_MAX_HORIZON_SECONDS,
+            max(cls._PUSH_RETRY_MIN_HORIZON_SECONDS, requested),
+        )
+
+    @classmethod
+    def push_retry_horizon_seconds(cls, max_attempts: int | None = None) -> float:
+        attempts = cls._PUSH_MAX_ATTEMPTS if max_attempts is None else max(1, int(max_attempts))
+        return sum(cls._push_retry_delay(attempt) for attempt in range(1, attempts))
+
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        push_retry_min_horizon_seconds: float | int | str | None = None,
+    ) -> None:
         self._tasks: "OrderedDict[tuple[str, str, str, str], dict[str, Any]]" = OrderedDict()
         self._watchers: dict[tuple[str, str, str, str], list[Future]] = {}
         self._lock = threading.RLock()
         self._db_path = Path(path) if path is not None else self._default_db_path()
+        self._push_retry_min_horizon_seconds = self._validated_push_retry_horizon(push_retry_min_horizon_seconds)
+        self._push_max_attempts = self._push_attempts_for_horizon(self._push_retry_min_horizon_seconds)
         self._init_db()
         self._load_tasks()
 
@@ -1381,7 +1425,7 @@ class TaskStore:
                     ORDER BY next_attempt_at ASC, id ASC
                     LIMIT 1
                     """,
-                    (self._PUSH_MAX_ATTEMPTS, cutoff, cutoff),
+                    (self._push_max_attempts, cutoff, cutoff),
                 ).fetchone()
                 if not row:
                     con.commit()
@@ -1424,7 +1468,7 @@ class TaskStore:
                 ORDER BY next_attempt_at ASC, id ASC
                 LIMIT 1
                 """,
-                (self._PUSH_MAX_ATTEMPTS, cutoff, cutoff),
+                (self._push_max_attempts, cutoff, cutoff),
             ).fetchone()
             if not row:
                 con.commit()
@@ -1464,7 +1508,7 @@ class TaskStore:
                   AND attempts < ?
                   AND (claim_owner = '' OR claim_deadline IS NULL OR claim_deadline <= ?)
                 """,
-                (owner, cutoff + self._PUSH_CLAIM_TTL, cutoff, outbox_id, self._PUSH_MAX_ATTEMPTS, cutoff),
+                (owner, cutoff + self._PUSH_CLAIM_TTL, cutoff, outbox_id, self._push_max_attempts, cutoff),
             )
             con.commit()
             if cur.rowcount != 1:
@@ -1514,8 +1558,8 @@ class TaskStore:
                     )
                     con.commit()
                     return True
-                delay = min(300.0, 2.0 ** min(attempts, 8))
-                if attempts >= self._PUSH_MAX_ATTEMPTS:
+                delay = self._push_retry_delay(attempts)
+                if attempts >= self._push_max_attempts:
                     con.execute(
                         "UPDATE a2a_push_outbox SET delivery_state = 'failed', attempts = ?, "
                         "last_attempt_at = ?, next_attempt_at = ?, updated_at = ?, last_error = ?, "

@@ -477,6 +477,9 @@ class A2AAdapter(BasePlatformAdapter):
         extra = getattr(config, "extra", {}) or {}
         self.port = int(os.getenv("A2A_PORT") or extra.get("port", _DEFAULT_PORT))
         self.host = security.resolve_bind_host()
+        self.push_retry_min_horizon_seconds = protocol.TaskStore._validated_push_retry_horizon(
+            extra.get("push_retry_min_horizon_seconds")
+        )
         self.agent_name = _default_agent_name()
         self._advertised_toolsets = [
             t.strip() for t in (
@@ -493,7 +496,9 @@ class A2AAdapter(BasePlatformAdapter):
 
         # Per-adapter protocol state (not module-global): task store, anti-loop
         # turn tracking, and rate limiting.
-        self.tasks = protocol.TaskStore()
+        self.tasks = protocol.TaskStore(
+            push_retry_min_horizon_seconds=self.push_retry_min_horizon_seconds,
+        )
         self._turns = protocol.TurnTracker()
         self._rate_limiter = protocol.RateLimiter()
 
