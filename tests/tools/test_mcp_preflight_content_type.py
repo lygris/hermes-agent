@@ -22,6 +22,7 @@ the OAuth handshake consults automatically.
 from __future__ import annotations
 
 import asyncio
+import json
 import http.server
 import socketserver
 import threading
@@ -29,7 +30,7 @@ from contextlib import contextmanager
 
 import pytest
 
-from tools.mcp_tool import MCPServerTask, NonMcpEndpointError
+from tools.mcp_tool import LATEST_PROTOCOL_VERSION, MCPServerTask, NonMcpEndpointError
 
 
 def _make_task(name: str = "probe_srv") -> MCPServerTask:
@@ -59,7 +60,9 @@ def _handler(status: int = 200,
              body: bytes = b"<html>x</html>", head_status=None, record=None,
              post_content_type: "str | None" = None,
              post_body: bytes = b"",
-             post_status: "int | None" = None):
+             post_status: "int | None" = None,
+             capture_headers=None,
+             capture_post_body=None):
     """Build a BaseHTTPRequestHandler that replies with the given shape.
 
     ``head_status`` lets HEAD return a different status than GET (to exercise
@@ -84,21 +87,29 @@ def _handler(status: int = 200,
         def do_HEAD(self):
             if record is not None:
                 record.append("HEAD")
+            if capture_headers is not None:
+                capture_headers.append(dict(self.headers))
             sc = head_status if head_status is not None else status
             self._write(sc, content_type, b"")
 
         def do_GET(self):
             if record is not None:
                 record.append("GET")
+            if capture_headers is not None:
+                capture_headers.append(dict(self.headers))
             self._write(status, content_type, body)
 
         def do_POST(self):
             if record is not None:
                 record.append("POST")
+            if capture_headers is not None:
+                capture_headers.append(dict(self.headers))
             # Read and discard request body to avoid broken pipe.
             length = int(self.headers.get("Content-Length", 0))
             if length:
-                self.rfile.read(length)
+                raw = self.rfile.read(length)
+                if capture_post_body is not None:
+                    capture_post_body.append(raw)
             sc = post_status if post_status is not None else status
             ct = post_content_type if post_content_type is not None else content_type
             pb = post_body if post_body else body
@@ -148,9 +159,105 @@ def test_valid_mcp_content_types_pass(content_type):
         asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
 
 
+def test_json_endpoint_requires_real_initialize_response():
+    """A generic JSON API/health endpoint is not a Streamable HTTP MCP server.
+
+    The Mac LMCP shim regression returned HTTP 200 + application/json to an
+    authenticated initialize POST, but the body was ordinary dashboard JSON, not
+    a JSON-RPC initialize result. Preflight must reject that deterministically
+    instead of letting the SDK hang until connect_timeout.
+    """
+    task = _make_task("local-mcp")
+    auth_header = "Bearer fixture-value-should-not-leak"
+    with _serve(_handler(
+        status=200,
+        content_type="application/json",
+        body=b'{"status":"ok"}',
+        post_content_type="application/json",
+        post_body=b'{"cloud_data_enabled":false,"hostname":"MacBook"}',
+    )) as base:
+        with pytest.raises(NonMcpEndpointError) as exc_info:
+            asyncio.run(task._preflight_content_type(
+                f"{base}/mcp",
+                headers={"Authorization": auth_header},
+                timeout=5.0,
+            ))
+    msg = str(exc_info.value)
+    assert "JSON-RPC initialize" in msg
+    assert "fixture-value" not in msg
+    assert auth_header not in msg
+
+
+def test_authenticated_initialize_json_response_passes_and_sends_protocol_headers():
+    """Preflight accepts a real authenticated JSON-RPC initialize response.
+
+    A valid stateless Streamable HTTP endpoint may return no MCP-Session-Id on
+    initialize. What matters for this probe is that POST returns JSON-RPC 2.0
+    with an initialize result advertising capabilities.
+    """
+    task = _make_task("good-srv")
+    record: list[str] = []
+    headers_seen: list[dict] = []
+    post_bodies: list[bytes] = []
+    initialize_response = json.dumps({
+        "jsonrpc": "2.0",
+        "id": "_probe",
+        "result": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {"tools": {"listChanged": False}},
+            "serverInfo": {"name": "good-srv", "version": "1.0"},
+        },
+    }).encode()
+    with _serve(_handler(
+        status=200,
+        content_type="application/json",
+        body=b'{"status":"healthy"}',
+        post_content_type="application/json",
+        post_body=initialize_response,
+        record=record,
+        capture_headers=headers_seen,
+        capture_post_body=post_bodies,
+    )) as base:
+        asyncio.run(task._preflight_content_type(
+            f"{base}/mcp",
+            headers={"Authorization": "Bearer test-token"},
+            timeout=5.0,
+        ))
+
+    assert "POST" in record
+    post_headers = headers_seen[record.index("POST")]
+    assert post_headers["Authorization"] == "Bearer test-token"
+    assert post_headers["MCP-Protocol-Version"] == LATEST_PROTOCOL_VERSION
+    posted = json.loads(post_bodies[0].decode())
+    assert posted["method"] == "initialize"
+    assert posted["params"]["protocolVersion"] == LATEST_PROTOCOL_VERSION
+
+
 def test_missing_content_type_passes():
     task = _make_task()
     with _serve(_handler(status=200, content_type=None, body=b"")) as base:
+        asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
+
+
+def test_preflight_network_timeout_does_not_poison_later_recovery():
+    """Transport failures remain best-effort and do not poison future probes."""
+    task = _make_task("recovering")
+    # Port 9 should be closed in the test container. Connection failure must be
+    # left to the real SDK rather than converted into a permanent non-MCP error.
+    asyncio.run(task._preflight_content_type("http://127.0.0.1:9/mcp", timeout=0.05))
+
+    initialize_response = json.dumps({
+        "jsonrpc": "2.0",
+        "id": "_probe",
+        "result": {"protocolVersion": "2025-03-26", "capabilities": {}},
+    }).encode()
+    with _serve(_handler(
+        status=200,
+        content_type="application/json",
+        body=b'{"status":"healthy"}',
+        post_content_type="application/json",
+        post_body=initialize_response,
+    )) as base:
         asyncio.run(task._preflight_content_type(f"{base}/mcp", timeout=5.0))
 
 

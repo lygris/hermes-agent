@@ -977,6 +977,29 @@ class NonMcpEndpointError(ConnectionError):
     """
 
 
+def _looks_like_initialize_response(payload: Any) -> bool:
+    """Return True when *payload* is a JSON-RPC initialize result.
+
+    Streamable HTTP endpoints can legitimately answer a direct JSON-RPC
+    ``initialize`` probe with either ``application/json`` or
+    ``text/event-stream``.  A plain JSON dashboard/health API can carry the
+    same content type, so content type alone is not enough proof that the URL
+    is an MCP endpoint.
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("jsonrpc") != "2.0":
+        return False
+    result = payload.get("result")
+    if not isinstance(result, dict):
+        return False
+    capabilities = result.get("capabilities")
+    if not isinstance(capabilities, dict):
+        return False
+    protocol_version = result.get("protocolVersion")
+    return protocol_version is None or isinstance(protocol_version, str)
+
+
 def _unwrap_exception_group(exc: BaseException) -> BaseException:
     """Extract the root-cause exception from anyio TaskGroup wrappers.
 
@@ -2644,43 +2667,74 @@ class MCPServerTask:
 
                 # Some MCP servers (e.g. DocuSeal) serve their web UI on
                 # HEAD/GET but speak Streamable HTTP only via POST.  Before
-                # rejecting the endpoint, try a lightweight JSON-RPC POST
-                # probe so we don't false-positive on POST-only servers.
+                # rejecting those endpoints, try a lightweight JSON-RPC
+                # initialize POST.  Additionally, when the user configured
+                # headers (usually Authorization), validate application/json
+                # responses with the same initialize probe: a generic
+                # authenticated JSON health/API route can otherwise look like
+                # MCP to content-type preflight and then make the SDK wait for
+                # the full connect timeout.
                 ct = (
                     resp.headers.get("content-type", "")
                     .split(";")[0]
                     .strip()
                     .lower()
                 )
-                if (
+                initialize_probe_error: Optional[str] = None
+                post_resp = None
+                should_probe_initialize = (
                     ct
-                    and ct not in self._MCP_CONTENT_TYPES
                     and 200 <= resp.status_code < 300
-                ):
+                    and (
+                        ct not in self._MCP_CONTENT_TYPES
+                        or (ct == "application/json" and bool(probe_headers))
+                    )
+                )
+                if should_probe_initialize:
+                    post_headers = {
+                        **probe_headers,
+                        "Content-Type": "application/json",
+                        "Accept": "application/json, text/event-stream",
+                    }
+                    if not any(k.lower() == "mcp-protocol-version" for k in post_headers):
+                        post_headers["MCP-Protocol-Version"] = LATEST_PROTOCOL_VERSION
                     post_resp = await client.post(
                         url,
-                        headers={
-                            **probe_headers,
-                            "Content-Type": "application/json",
-                            "Accept": "application/json, text/event-stream",
-                        },
-                        content=(
-                            '{"jsonrpc":"2.0","id":"_probe",'
-                            '"method":"initialize",'
-                            '"params":{"protocolVersion":"2025-03-26",'
-                            '"capabilities":{},'
-                            '"clientInfo":{"name":"hermes-probe",'
-                            '"version":"0.1"}}}'
-                        ),
+                        headers=post_headers,
+                        content=json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": "_probe",
+                            "method": "initialize",
+                            "params": {
+                                "protocolVersion": LATEST_PROTOCOL_VERSION,
+                                "capabilities": {},
+                                "clientInfo": {
+                                    "name": "hermes-probe",
+                                    "version": "0.1",
+                                },
+                            },
+                        }),
                     )
-                    if 200 <= post_resp.status_code < 300:
-                        post_ct = (
-                            post_resp.headers.get("content-type", "")
-                            .split(";")[0]
-                            .strip()
-                            .lower()
-                        )
-                        if post_ct in self._MCP_CONTENT_TYPES:
+                    post_ct = (
+                        post_resp.headers.get("content-type", "")
+                        .split(";")[0]
+                        .strip()
+                        .lower()
+                    )
+                    if 200 <= post_resp.status_code < 300 and post_ct in self._MCP_CONTENT_TYPES:
+                        if post_ct == "application/json":
+                            try:
+                                payload = post_resp.json()
+                            except (TypeError, ValueError):
+                                initialize_probe_error = "invalid JSON"
+                            else:
+                                if _looks_like_initialize_response(payload):
+                                    resp = post_resp
+                                else:
+                                    initialize_probe_error = "not a JSON-RPC initialize result"
+                        else:
+                            # SSE response streams cannot be cheaply parsed here;
+                            # the MCP content type is enough for preflight.
                             resp = post_resp
         except _httpx.HTTPError:
             return  # DNS/connect/timeout/transport error — let the SDK try.
@@ -2693,6 +2747,15 @@ class MCPServerTask:
         ct_base = resp.headers.get("content-type", "").split(";")[0].strip().lower()
         if not ct_base:
             return  # No content type advertised — don't second-guess the SDK.
+        if initialize_probe_error:
+            raise NonMcpEndpointError(
+                f"MCP server '{self.name}' at {url} returned Content-Type "
+                f"'application/json' but its initialize POST was "
+                f"{initialize_probe_error}, not a JSON-RPC initialize response. "
+                "The URL most likely points at a JSON API or health endpoint "
+                "rather than a Streamable HTTP MCP endpoint."
+            )
+
         if ct_base in self._MCP_CONTENT_TYPES:
             return  # Looks like a real MCP endpoint.
 

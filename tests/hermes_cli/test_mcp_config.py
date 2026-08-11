@@ -302,6 +302,61 @@ class TestMcpTest:
         assert "Connected" in out
         assert "Tools discovered: 2" in out
 
+    def test_test_unknown_server_returns_failure_code(self, tmp_path, capsys):
+        _seed_config(tmp_path, {})
+        from hermes_cli.mcp_config import cmd_mcp_test
+
+        rc = cmd_mcp_test(_make_args(name="ghost"))
+
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "not found" in out
+
+    def test_test_connection_failure_returns_failure_code_and_redacts_secret(
+        self, tmp_path, capsys, monkeypatch
+    ):
+        _seed_config(tmp_path, {
+            "local-mcp": {
+                "url": "http://127.0.0.1:8765/mcp",
+                "headers": {"Authorization": "Bearer ${MCP_LOCAL_MCP_API_KEY}"},
+            },
+        })
+        monkeypatch.setenv("MCP_LOCAL_MCP_API_KEY", "secret-token-value")
+
+        def mock_probe(name, config, **kw):
+            raise TimeoutError(
+                "initialize timed out with Authorization: Bearer secret-token-value"
+            )
+
+        monkeypatch.setattr(
+            "hermes_cli.mcp_config._probe_single_server", mock_probe
+        )
+        from hermes_cli.mcp_config import cmd_mcp_test
+
+        rc = cmd_mcp_test(_make_args(name="local-mcp"))
+
+        out = capsys.readouterr().out
+        assert rc == 1
+        assert "Connection failed" in out
+        assert "secret-token-value" not in out
+        assert "secret...alue" not in out
+        assert "[REDACTED]" in out
+
+    def test_mcp_command_propagates_test_failure_code(self, tmp_path, monkeypatch):
+        _seed_config(tmp_path, {})
+        from hermes_cli.mcp_config import mcp_command
+
+        rc = mcp_command(_make_args(mcp_action="test", name="ghost"))
+
+        assert rc == 1
+
+    def test_main_cmd_mcp_propagates_mcp_command_return(self, monkeypatch):
+        from hermes_cli import main as main_mod
+
+        monkeypatch.setattr("hermes_cli.mcp_config.mcp_command", lambda args: 7)
+
+        assert main_mod.cmd_mcp(_make_args(mcp_action="test", name="ghost")) == 7
+
     def test_probe_uses_configured_connect_timeout(self, monkeypatch):
         """OAuth-capable probes must not hard-code a short 30s timeout."""
         import asyncio
