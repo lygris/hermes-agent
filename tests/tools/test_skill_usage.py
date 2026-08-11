@@ -76,6 +76,52 @@ def test_save_and_load_roundtrip(skills_home):
     assert loaded["skill-a"]["state"] == "active"
 
 
+def test_save_usage_restores_sidecar_owner_from_profile_skills_dir(skills_home, monkeypatch):
+    """A root-run profile refresh must not leave .usage.json root-owned.
+
+    The live regression was a profile-local ``skills/.usage.json`` rewritten by
+    a privileged maintenance path as root:0600, locking normal profile workers
+    out. ``save_usage`` must explicitly hand the sidecar back to the profile's
+    skills directory owner after atomic replace.
+    """
+    import tools.skill_usage as mod
+
+    restored = []
+    monkeypatch.setattr(mod, "_restore_owner_from_parent", lambda p: restored.append(Path(p)))
+
+    mod.save_usage({"skill-a": {"use_count": 1}})
+
+    assert restored == [skills_home / "skills" / ".usage.json"]
+
+
+def test_restore_usage_owner_skips_symlinked_sidecar(skills_home, tmp_path, monkeypatch):
+    """Ownership repair must not follow a symlinked .usage.json target."""
+    if os.name != "posix":
+        pytest.skip("POSIX-only")
+    if not hasattr(os, "symlink"):
+        pytest.skip("requires symlink support")
+
+    import tools.skill_usage as mod
+
+    outside = tmp_path / "outside-usage.json"
+    outside.write_text("{}", encoding="utf-8")
+    usage = skills_home / "skills" / ".usage.json"
+    usage.symlink_to(outside)
+
+    chown_calls = []
+    monkeypatch.setattr(
+        mod.os,
+        "chown",
+        lambda path, uid, gid, **kwargs: chown_calls.append((Path(path), uid, gid, kwargs)),
+    )
+
+    mod._restore_owner_from_parent(usage)
+
+    assert usage.is_symlink()
+    assert usage.resolve() == outside
+    assert chown_calls == []
+
+
 def test_get_record_missing_returns_empty_record(skills_home):
     from tools.skill_usage import get_record
     rec = get_record("nonexistent")

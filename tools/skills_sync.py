@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import shutil
+import stat
 import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -49,6 +50,100 @@ from hermes_constants import get_bundled_skills_dir, get_hermes_home, get_option
 from agent.skill_utils import is_excluded_skill_path
 from typing import Dict, List, Optional, Set, Tuple
 from utils import atomic_replace
+
+
+_SUPPORTS_CHOWN_FOLLOW_SYMLINKS = (
+    hasattr(os, "chown")
+    and os.chown in getattr(os, "supports_follow_symlinks", set())
+)
+
+
+def _safe_skill_artifact_path(path: Path) -> bool:
+    """Whether ``path`` is safely addressable below ``SKILLS_DIR``.
+
+    ``follow_symlinks=False`` only protects the final path component. It does
+    not stop ``skills/category -> /outside`` from making
+    ``skills/category/name/SKILL.md`` operate on ``/outside/name/SKILL.md``.
+    For profile-owned skill artifacts, refuse paths that are outside the skill
+    root, the root itself, or have any symlink ancestor below the root.
+    """
+    try:
+        if SKILLS_DIR.is_symlink():
+            return False
+        rel = Path(path).relative_to(SKILLS_DIR)
+    except (OSError, ValueError):
+        return False
+    if not rel.parts or any(part == ".." for part in rel.parts):
+        return False
+
+    current = SKILLS_DIR
+    for part in rel.parts:
+        current = current / part
+        try:
+            if current.is_symlink():
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _safe_manifest_path(path: Path) -> bool:
+    """Whether the bundled-skill manifest can be read or atomically replaced.
+
+    Only ``SKILLS_DIR/.bundled_manifest`` is a valid sync manifest. It must
+    pass the same lstat-based symlink guard as other profile skill artifacts so
+    ``atomic_replace`` cannot follow a final symlink or symlink ancestor into an
+    outside target.
+    """
+    path = Path(path)
+    return path == SKILLS_DIR / ".bundled_manifest" and _safe_skill_artifact_path(path)
+
+
+def _restore_owner_from_parent(path: Path) -> None:
+    """Best-effort chown of a just-written artifact to its parent owner.
+
+    Never follow symlinks while repairing ownership. A profile-local skill tree
+    can contain symlinked support files; privileged sync must not chown the
+    symlink target outside the profile skills tree.
+    """
+    if os.name != "posix" or not hasattr(os, "chown"):
+        return
+    if not _safe_skill_artifact_path(path):
+        return
+    try:
+        parent_stat = path.parent.lstat()
+        if stat.S_ISLNK(parent_stat.st_mode):
+            return
+        path_stat = path.lstat()
+        if stat.S_ISLNK(path_stat.st_mode):
+            return
+        if _SUPPORTS_CHOWN_FOLLOW_SYMLINKS:
+            os.chown(path, parent_stat.st_uid, parent_stat.st_gid, follow_symlinks=False)
+        elif hasattr(os, "lchown"):
+            os.lchown(path, parent_stat.st_uid, parent_stat.st_gid)
+        else:
+            return
+    except (OSError, TypeError):
+        pass
+
+
+def _restore_tree_owner_from_parent(path: Path) -> None:
+    """Best-effort recursive chown of a just-copied tree to parent owner."""
+    if not _safe_skill_artifact_path(path):
+        return
+    _restore_owner_from_parent(path)
+    if path.is_symlink() or not path.is_dir():
+        return
+    try:
+        for root, dirs, files in os.walk(path, followlinks=False):
+            root_path = Path(root)
+            dirs[:] = [name for name in dirs if not (root_path / name).is_symlink()]
+            for name in dirs:
+                _restore_owner_from_parent(root_path / name)
+            for name in files:
+                _restore_owner_from_parent(root_path / name)
+    except OSError:
+        pass
 
 logger = logging.getLogger(__name__)
 
@@ -117,7 +212,7 @@ def _read_manifest() -> Dict[str, str]:
     Handles both v1 (plain names) and v2 (name:hash) formats.
     v1 entries get an empty hash string which triggers migration on next sync.
     """
-    if not MANIFEST_FILE.exists():
+    if not MANIFEST_FILE.exists() or not _safe_manifest_path(MANIFEST_FILE):
         return {}
     try:
         result = {}
@@ -171,6 +266,9 @@ def _write_manifest(entries: Dict[str, str]):
     """
     import tempfile
 
+    if not _safe_manifest_path(MANIFEST_FILE):
+        logger.debug("Refusing to write unsafe skills manifest path %s", MANIFEST_FILE)
+        return
     MANIFEST_FILE.parent.mkdir(parents=True, exist_ok=True)
     data = "\n".join(f"{name}:{hash_val}" for name, hash_val in sorted(entries.items())) + "\n"
 
@@ -186,6 +284,7 @@ def _write_manifest(entries: Dict[str, str]):
                 f.flush()
                 os.fsync(f.fileno())
             atomic_replace(tmp_path, MANIFEST_FILE)
+            _restore_owner_from_parent(MANIFEST_FILE)
         except BaseException:
             try:
                 os.unlink(tmp_path)
@@ -365,6 +464,8 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
 
     for folder_name, install_path, src in targets:
         dest = SKILLS_DIR / Path(*install_path.split("/"))
+        if not _safe_skill_artifact_path(dest):
+            continue
         src_hash = _dir_hash(src)
         canonical_ok = dest.exists() and _dir_hash(dest) == src_hash
 
@@ -396,6 +497,7 @@ def restore_official_optional_skill(name: str, *, restore: bool = False) -> dict
             if not dest.exists():
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(src, dest)
+                _restore_tree_owner_from_parent(dest)
                 restored.append(folder_name)
         elif not canonical_ok:
             continue
@@ -493,6 +595,8 @@ def _backfill_optional_provenance(quiet: bool = False) -> List[str]:
         if lock_name in installed or install_path in existing_paths:
             continue
         dest = SKILLS_DIR / Path(*install_path.split("/"))
+        if not _safe_skill_artifact_path(dest):
+            continue
         if not dest.exists() or not dest.is_dir():
             # The active tree may hold the same skill under a DIFFERENT
             # category path than the repo uses — categories get reorganized
@@ -733,6 +837,15 @@ def sync_skills(quiet: bool = False) -> dict:
             continue
 
         dest = _compute_relative_dest(skill_src, bundled_dir)
+        if not _safe_skill_artifact_path(dest):
+            skipped += 1
+            if not quiet:
+                try:
+                    rel_dest = dest.relative_to(SKILLS_DIR).as_posix()
+                except ValueError:
+                    rel_dest = str(dest)
+                print(f"  ! {skill_name}: skipped unsafe skill path {rel_dest}")
+            continue
         bundled_hash = _dir_hash(skill_src)
 
         # Recover an orphaned backup before classifying. If a previous
@@ -813,6 +926,7 @@ def sync_skills(quiet: bool = False) -> dict:
                     # subsequent sync, permanently blocking bundled updates.
                     skipped += 1
                     if _dir_hash(dest) == bundled_hash:
+                        _restore_tree_owner_from_parent(dest)
                         manifest[skill_name] = bundled_hash
                     elif not quiet:
                         print(
@@ -824,6 +938,7 @@ def sync_skills(quiet: bool = False) -> dict:
                 else:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(skill_src, dest)
+                    _restore_tree_owner_from_parent(dest)
                     copied.append(skill_name)
                     manifest[skill_name] = bundled_hash
                     if not quiet:
@@ -843,6 +958,7 @@ def sync_skills(quiet: bool = False) -> dict:
             # bundled source changes, the normal user-modification check below
             # still protects local edits before any overwrite.
             if origin_hash and bundled_hash == origin_hash:
+                _restore_owner_from_parent(dest / "SKILL.md")
                 skipped += 1
                 continue
 
@@ -880,6 +996,7 @@ def sync_skills(quiet: bool = False) -> dict:
                     shutil.move(str(dest), str(backup))
                     try:
                         shutil.copytree(skill_src, dest)
+                        _restore_tree_owner_from_parent(dest)
                         manifest[skill_name] = bundled_hash
                         updated.append(skill_name)
                         if not quiet:
@@ -924,10 +1041,13 @@ def sync_skills(quiet: bool = False) -> dict:
     for desc_md in bundled_dir.rglob("DESCRIPTION.md"):
         rel = desc_md.relative_to(bundled_dir)
         dest_desc = SKILLS_DIR / rel
+        if not _safe_skill_artifact_path(dest_desc):
+            continue
         if not dest_desc.exists():
             try:
                 dest_desc.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(desc_md, dest_desc)
+                _restore_owner_from_parent(dest_desc)
             except (OSError, IOError) as e:
                 logger.debug("Could not copy %s: %s", desc_md, e)
 

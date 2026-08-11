@@ -164,7 +164,30 @@ def test_atomic_yaml_write_restores_owner_on_real_symlink_target(
     assert chown_calls == [(real, 123, 456)]
 
 
+def test_atomic_write_text_preserves_owner_for_skill_md_rewrites(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """skill_manage rewrites use atomic_write_text and must preserve owner."""
+    if os.name != "posix":
+        pytest.skip("POSIX-only")
 
+    from utils import atomic_write_text
+
+    skill_md = tmp_path / "skills" / "devops" / "example" / "SKILL.md"
+    skill_md.parent.mkdir(parents=True)
+    skill_md.write_text("old\n", encoding="utf-8")
+
+    chown_calls: list[tuple[Path, int, int]] = []
+    monkeypatch.setattr("utils._preserve_file_owner", lambda _path: (123, 456))
+    monkeypatch.setattr(
+        "utils.os.chown",
+        lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
+    )
+
+    atomic_write_text(skill_md, "new\n")
+
+    assert chown_calls == [(skill_md, 123, 456)]
+    assert skill_md.read_text(encoding="utf-8") == "new\n"
 
 
 

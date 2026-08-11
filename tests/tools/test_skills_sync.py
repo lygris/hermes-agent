@@ -2,6 +2,7 @@
 
 import shutil
 import json
+import os
 import pytest
 from pathlib import Path
 from unittest.mock import patch
@@ -25,7 +26,7 @@ class TestReadWriteManifest:
         manifest_file = tmp_path / ".bundled_manifest"
         entries = {"zebra": "hash1", "alpha": "hash2", "middle": "hash3"}
 
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
+        with patch("tools.skills_sync.SKILLS_DIR", tmp_path), patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
             _write_manifest(entries)
             result = _read_manifest()
 
@@ -35,7 +36,7 @@ class TestReadWriteManifest:
         assert names == ["alpha", "middle", "zebra"]
 
         # A missing manifest reads as empty, not an error.
-        with patch("tools.skills_sync.MANIFEST_FILE", tmp_path / "nonexistent"):
+        with patch("tools.skills_sync.SKILLS_DIR", tmp_path), patch("tools.skills_sync.MANIFEST_FILE", tmp_path / "nonexistent"):
             assert _read_manifest() == {}
 
     def test_reads_v1_lines_blanks_and_mixed_formats(self, tmp_path):
@@ -44,7 +45,7 @@ class TestReadWriteManifest:
         # lines are ignored; mixed v1/v2 lines are handled gracefully.
         manifest_file.write_text("old-skill\n\n  \nnew-skill:abc123\n")
 
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
+        with patch("tools.skills_sync.SKILLS_DIR", tmp_path), patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
             result = _read_manifest()
 
         assert result == {"old-skill": "", "new-skill": "abc123"}
@@ -446,8 +447,215 @@ class TestSyncSkills:
         assert (skills_dir / "old-skill" / "SKILL.md").exists()
         assert (skills_dir / "category" / "DESCRIPTION.md").exists()
         # v2 manifest: non-empty MD5 hashes for both skills.
-        assert len(manifest["new-skill"]) == 32
         assert len(manifest["old-skill"]) == 32
+        assert len(manifest["new-skill"]) == 32
+
+    def test_sync_restores_profile_owned_skill_artifacts_after_privileged_write(self, tmp_path, monkeypatch):
+        """Root-run bundled refresh must hand copied skills/manifest back.
+
+        Regression target: profile workers were blocked by root-owned 0600
+        ``skills/.bundled_manifest`` and a copied bundled SKILL.md after a
+        privileged profile refresh. Sync should repair only artifacts it just
+        writes or byte-identical bundled copies it owns.
+        """
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+        restored_files = []
+        restored_trees = []
+
+        monkeypatch.setattr(
+            "tools.skills_sync._restore_owner_from_parent",
+            lambda p: restored_files.append(Path(p)),
+        )
+        monkeypatch.setattr(
+            "tools.skills_sync._restore_tree_owner_from_parent",
+            lambda p: restored_trees.append(Path(p)),
+        )
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            sync_skills(quiet=True)
+            sync_skills(quiet=True)
+
+        assert manifest_file in restored_files
+        assert skills_dir / "category" / "DESCRIPTION.md" in restored_files
+        assert skills_dir / "category" / "new-skill" in restored_trees
+        assert skills_dir / "old-skill" in restored_trees
+        # Second idempotent sync hits the unchanged-origin branch and repairs
+        # the owned SKILL.md path without recursing over unrelated files.
+        assert skills_dir / "category" / "new-skill" / "SKILL.md" in restored_files
+        assert skills_dir / "old-skill" / "SKILL.md" in restored_files
+
+    def test_sync_ownership_repair_does_not_chown_symlinked_skill_md(self, tmp_path, monkeypatch):
+        """Privileged idempotent sync must not follow/chown symlinked artifacts.
+
+        Regression target from review: an unchanged bundled skill branch repairs
+        ``dest/SKILL.md`` ownership. If that profile-local file is a symlink,
+        ``os.chown(path, ...)`` would follow it and chown the target outside the
+        skill artifact. The repair must skip symlinks instead.
+        """
+        if os.name != "posix":
+            pytest.skip("POSIX-only")
+        if not hasattr(os, "symlink"):
+            pytest.skip("requires symlink support")
+
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+        dest = skills_dir / "category" / "new-skill"
+        dest.mkdir(parents=True)
+        victim = tmp_path / "outside-victim"
+        skill_body = (bundled / "category" / "new-skill" / "SKILL.md").read_text()
+        victim.write_text(skill_body)
+        (dest / "SKILL.md").symlink_to(victim)
+        (dest / "main.py").write_text((bundled / "category" / "new-skill" / "main.py").read_text())
+
+        manifest_file.parent.mkdir(parents=True, exist_ok=True)
+        manifest_file.write_text(f"new-skill:{_dir_hash(bundled / 'category' / 'new-skill')}\n")
+
+        chown_calls = []
+        monkeypatch.setattr(
+            "tools.skills_sync.os.chown",
+            lambda path, uid, gid, **kwargs: chown_calls.append((Path(path), uid, gid, kwargs)),
+        )
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            result = sync_skills(quiet=True)
+
+        symlink_path = dest / "SKILL.md"
+        assert symlink_path.is_symlink()
+        assert symlink_path.resolve() == victim
+        assert "new-skill" not in result["updated"]
+        assert all(call[0] != symlink_path for call in chown_calls)
+        assert all(call[0] != victim for call in chown_calls)
+
+    def test_tree_ownership_repair_skips_symlink_children(self, tmp_path, monkeypatch):
+        """Recursive repair must not follow symlinked files or directories."""
+        if os.name != "posix":
+            pytest.skip("POSIX-only")
+        if not hasattr(os, "symlink"):
+            pytest.skip("requires symlink support")
+
+        from tools.skills_sync import _restore_tree_owner_from_parent
+
+        tree = tmp_path / "skills" / "category" / "example"
+        tree.mkdir(parents=True)
+        real_file = tree / "SKILL.md"
+        real_file.write_text("# real\n")
+        outside_file = tmp_path / "outside-file"
+        outside_file.write_text("secret\n")
+        (tree / "linked-file").symlink_to(outside_file)
+        outside_dir = tmp_path / "outside-dir"
+        outside_dir.mkdir()
+        (outside_dir / "nested").write_text("nested\n")
+        (tree / "linked-dir").symlink_to(outside_dir, target_is_directory=True)
+
+        chown_calls = []
+        monkeypatch.setattr(
+            "tools.skills_sync.os.chown",
+            lambda path, uid, gid, **kwargs: chown_calls.append((Path(path), uid, gid, kwargs)),
+        )
+        monkeypatch.setattr("tools.skills_sync.SKILLS_DIR", tmp_path / "skills")
+
+        _restore_tree_owner_from_parent(tree)
+
+        called_paths = {call[0] for call in chown_calls}
+        assert tree in called_paths
+        assert real_file in called_paths
+        assert tree / "linked-file" not in called_paths
+        assert tree / "linked-dir" not in called_paths
+        assert outside_file not in called_paths
+        assert outside_dir not in called_paths
+        assert outside_dir / "nested" not in called_paths
+
+    def test_sync_skips_symlinked_category_ancestor_without_writing_outside(self, tmp_path, monkeypatch):
+        """Bundled sync must not copy/chown through a symlink ancestor.
+
+        ``follow_symlinks=False`` on chown protects only the leaf. If
+        ``skills/category`` is a symlink, copytree to
+        ``skills/category/new-skill`` writes outside the profile tree before
+        ownership repair even runs. Treat that destination as unsafe and skip
+        it entirely.
+        """
+        if os.name != "posix":
+            pytest.skip("POSIX-only")
+        if not hasattr(os, "symlink"):
+            pytest.skip("requires symlink support")
+
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+        outside = tmp_path / "outside-category-target"
+        outside.mkdir()
+        skills_dir.mkdir()
+        (skills_dir / "category").symlink_to(outside, target_is_directory=True)
+
+        chown_calls = []
+        monkeypatch.setattr(
+            "tools.skills_sync.os.chown",
+            lambda path, uid, gid, **kwargs: chown_calls.append((Path(path), uid, gid, kwargs)),
+        )
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            result = sync_skills(quiet=True)
+            manifest = _read_manifest()
+
+        assert (skills_dir / "category").is_symlink()
+        assert not (outside / "new-skill").exists()
+        assert not (outside / "DESCRIPTION.md").exists()
+        assert "new-skill" not in result["copied"]
+        assert "new-skill" not in manifest
+        assert all(outside not in call[0].parents and call[0] != outside for call in chown_calls)
+
+    def test_sync_skips_symlinked_manifest_without_writing_outside(self, tmp_path):
+        """Bundled sync must not atomic-replace through a manifest symlink."""
+        if os.name != "posix":
+            pytest.skip("POSIX-only")
+        if not hasattr(os, "symlink"):
+            pytest.skip("requires symlink support")
+
+        bundled = self._setup_bundled(tmp_path)
+        skills_dir = tmp_path / "user_skills"
+        manifest_file = skills_dir / ".bundled_manifest"
+        outside = tmp_path / "outside-manifest-target"
+        outside.write_text("ORIGINAL")
+        skills_dir.mkdir()
+        manifest_file.symlink_to(outside)
+
+        with self._patches(bundled, skills_dir, manifest_file):
+            result = sync_skills(quiet=True)
+            manifest = _read_manifest()
+
+        assert manifest_file.is_symlink()
+        assert outside.read_text() == "ORIGINAL"
+        assert "new-skill" in result["copied"]
+        assert manifest == {}
+
+    def test_owner_repair_uses_non_following_chown_api(self, tmp_path, monkeypatch):
+        """Ownership repair should explicitly request non-following chown."""
+        if os.name != "posix":
+            pytest.skip("POSIX-only")
+
+        import tools.skills_sync as mod
+        from tools.skills_sync import _restore_owner_from_parent
+
+        artifact = tmp_path / "skills" / ".bundled_manifest"
+        artifact.parent.mkdir()
+        artifact.write_text("demo:hash\n")
+        chown_calls = []
+
+        monkeypatch.setattr(
+            "tools.skills_sync.os.chown",
+            lambda path, uid, gid, **kwargs: chown_calls.append((Path(path), kwargs)),
+        )
+        monkeypatch.setattr("tools.skills_sync.SKILLS_DIR", artifact.parent)
+
+        _restore_owner_from_parent(artifact)
+
+        if mod._SUPPORTS_CHOWN_FOLLOW_SYMLINKS:
+            assert chown_calls == [(artifact, {"follow_symlinks": False})]
+        else:
+            assert chown_calls == []
 
     def test_user_deleted_skill_not_re_added_and_stale_entries_cleaned(self, tmp_path):
         """In manifest but not on disk = user deleted it; don't re-add. And a
@@ -837,7 +1045,7 @@ class TestUpdateBackupRecovery:
         dest = skills_dir / "old-skill"
         dest.mkdir(parents=True)
         (dest / "SKILL.md").write_text(text)
-        with patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
+        with patch("tools.skills_sync.SKILLS_DIR", skills_dir), patch("tools.skills_sync.MANIFEST_FILE", manifest_file):
             _write_manifest({"old-skill": _dir_hash(dest)})
         return dest
 

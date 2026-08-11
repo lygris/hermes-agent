@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import stat
 import tempfile
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -37,6 +38,36 @@ from hermes_constants import get_hermes_home
 from agent.skill_utils import is_excluded_skill_path, is_external_skill_path
 
 logger = logging.getLogger(__name__)
+
+
+_SUPPORTS_CHOWN_FOLLOW_SYMLINKS = (
+    hasattr(os, "chown")
+    and os.chown in getattr(os, "supports_follow_symlinks", set())
+)
+
+
+def _restore_owner_from_parent(path: Path) -> None:
+    """Best-effort chown of .usage.json to the profile skills dir owner.
+
+    Do not follow symlinks when repairing ownership after privileged writes.
+    """
+    if os.name != "posix" or not hasattr(os, "chown"):
+        return
+    try:
+        parent_stat = path.parent.lstat()
+        if stat.S_ISLNK(parent_stat.st_mode):
+            return
+        path_stat = path.lstat()
+        if stat.S_ISLNK(path_stat.st_mode):
+            return
+        if _SUPPORTS_CHOWN_FOLLOW_SYMLINKS:
+            os.chown(path, parent_stat.st_uid, parent_stat.st_gid, follow_symlinks=False)
+        elif hasattr(os, "lchown"):
+            os.lchown(path, parent_stat.st_uid, parent_stat.st_gid)
+        else:
+            return
+    except (OSError, TypeError):
+        pass
 
 # fcntl is Unix-only; on Windows use msvcrt for file locking.
 msvcrt = None
@@ -691,6 +722,7 @@ def save_usage(data: Dict[str, Dict[str, Any]]) -> None:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, path)
+            _restore_owner_from_parent(path)
         except BaseException:
             try:
                 os.unlink(tmp_path)
