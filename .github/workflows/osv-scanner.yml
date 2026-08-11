@@ -69,13 +69,14 @@ jobs:
         run: |
           set -euo pipefail
           # Scan explicit lockfiles rather than recursing, so we only look at
-          # the five sources of truth and skip vendored / test / worktree dirs.
+          # the six sources of truth and skip vendored / test / worktree dirs.
           lockfiles=(
             uv.lock
             package-lock.json
             website/package-lock.json
             plugins/platforms/photon/sidecar/package-lock.json
             scripts/whatsapp-bridge/package-lock.json
+            docker/gitnexus/package-lock.json
           )
           args=()
           for lockfile in "${lockfiles[@]}"; do

@@ -24,7 +24,7 @@ concurrency:
 jobs:
   all-checks-pass:
     name: All required checks pass
-    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
+    runs-on: [self-hosted, Linux, X64, nesseth-org, docker-build]
     timeout-minutes: 120
 
     steps:
@@ -102,7 +102,10 @@ jobs:
         run: python scripts/ci/check_critical_supply_chain.py --base "$BASE_SHA" --head "$HEAD_SHA" --event "$EVENT_NAME"
 
       - name: Run OSV lockfile scan for dependency changes
-        if: steps.classify.outputs.deps == 'true' || steps.classify.outputs.npm_lock == 'true'
+        if: >-
+          steps.classify.outputs.deps == 'true' ||
+          steps.classify.outputs.npm_lock == 'true' ||
+          steps.classify.outputs.docker_meta == 'true'
         run: |
           set -euo pipefail
           version=2.3.8
@@ -121,6 +124,7 @@ jobs:
             website/package-lock.json
             plugins/platforms/photon/sidecar/package-lock.json
             scripts/whatsapp-bridge/package-lock.json
+            docker/gitnexus/package-lock.json
           )
           args=()
           for lockfile in "${lockfiles[@]}"; do
@@ -195,7 +199,8 @@ jobs:
         if: >-
           steps.classify.outputs.frontend == 'true' ||
           steps.classify.outputs.site == 'true' ||
-          steps.classify.outputs.npm_lock == 'true'
+          steps.classify.outputs.npm_lock == 'true' ||
+          steps.classify.outputs.docker_meta == 'true'
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
@@ -205,6 +210,13 @@ jobs:
             website/package-lock.json
             plugins/platforms/photon/sidecar/package-lock.json
             scripts/whatsapp-bridge/package-lock.json
+            docker/gitnexus/package-lock.json
+
+      - name: Check GitNexus runtime lockfile security contract
+        if: steps.classify.outputs.npm_lock == 'true' || steps.classify.outputs.docker_meta == 'true'
+        run: |
+          set -euo pipefail
+          python scripts/ci/check_gitnexus_lockfile_security.py
 
       - name: Run JS/TS workspace checks
         if: steps.classify.outputs.frontend == 'true' || steps.classify.outputs.npm_lock == 'true'

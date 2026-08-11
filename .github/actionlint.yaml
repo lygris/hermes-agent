@@ -1,5 +1,6 @@
 self-hosted-runner:
   labels:
     - ai-ml
+    - docker-build
     - generic-build
     - nesseth-org

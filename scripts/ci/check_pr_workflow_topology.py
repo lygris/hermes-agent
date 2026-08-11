@@ -16,9 +16,18 @@ from pathlib import Path
 EXPECTED_PR_WORKFLOW = "ci.yml"
 EXPECTED_JOB_ID = "all-checks-pass"
 EXPECTED_JOB_NAME = "All required checks pass"
-EXPECTED_RUNNER = ["self-hosted", "Linux", "X64", "ai-ml", "generic-build"]
-EXPECTED_RUNNER_TEXT = "[self-hosted, Linux, X64, ai-ml, generic-build]"
+EXPECTED_RUNNER = ["self-hosted", "Linux", "X64", "nesseth-org", "docker-build"]
+EXPECTED_RUNNER_TEXT = "[self-hosted, Linux, X64, nesseth-org, docker-build]"
 PR_CAPABLE_EVENTS = {"pull_request", "pull_request_target"}
+EXPECTED_OSV_LOCKFILES = [
+    "uv.lock",
+    "package-lock.json",
+    "website/package-lock.json",
+    "plugins/platforms/photon/sidecar/package-lock.json",
+    "scripts/whatsapp-bridge/package-lock.json",
+    "docker/gitnexus/package-lock.json",
+]
+OSV_LOCKFILE_WORKFLOWS = ("ci.yml", "osv-scanner.yml")
 
 
 def _strip_comment(value: str) -> str:
@@ -197,6 +206,41 @@ def _inline_list_from_block(block: list[str], key: str) -> list[str] | None:
     return None
 
 
+def _shell_array_values(lines: list[str], name: str) -> list[list[str]]:
+    arrays: list[list[str]] = []
+    for idx, line in enumerate(lines):
+        if line.strip() != f"{name}=(":
+            continue
+        values: list[str] = []
+        for raw in lines[idx + 1 :]:
+            stripped = _strip_comment(raw).strip()
+            if stripped == ")":
+                arrays.append(values)
+                break
+            if not stripped:
+                continue
+            values.append(_unquote(stripped))
+    return arrays
+
+
+def _check_osv_lockfile_contract(workflow: Path, lines: list[str]) -> list[str]:
+    arrays = _shell_array_values(lines, "lockfiles")
+    if not arrays:
+        return [f"{workflow}: expected an explicit lockfiles=(...) OSV scan list"]
+
+    errors: list[str] = []
+    expected = set(EXPECTED_OSV_LOCKFILES)
+    for values in arrays:
+        actual = set(values)
+        missing = sorted(expected - actual)
+        unexpected = sorted(actual - expected)
+        if missing:
+            errors.append(f"{workflow}: OSV lockfile scan list is missing {missing!r}")
+        if unexpected:
+            errors.append(f"{workflow}: OSV lockfile scan list has unreviewed entries {unexpected!r}")
+    return errors
+
+
 def check(root: Path) -> list[str]:
     workflows_dir = root / ".github" / "workflows"
     errors: list[str] = []
@@ -253,6 +297,14 @@ def check(root: Path) -> list[str]:
         )
     if any(line.startswith("    strategy:") for line in job):
         errors.append(f"{ci_path}: required PR job must not define a matrix strategy")
+
+    for workflow_name in OSV_LOCKFILE_WORKFLOWS:
+        workflow_path = workflows_dir / workflow_name
+        if not workflow_path.exists():
+            errors.append(f"{workflow_path}: expected OSV lockfile workflow to exist")
+            continue
+        workflow_lines = workflow_path.read_text(encoding="utf-8").splitlines()
+        errors.extend(_check_osv_lockfile_contract(workflow_path, workflow_lines))
 
     return errors
 

@@ -14,11 +14,43 @@ if _spec is None or _spec.loader is None:
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
 
+_OSV_LOCKFILES_BLOCK = """
+      lockfiles=(
+        uv.lock
+        package-lock.json
+        website/package-lock.json
+        plugins/platforms/photon/sidecar/package-lock.json
+        scripts/whatsapp-bridge/package-lock.json
+        docker/gitnexus/package-lock.json
+      )
+"""
+
 
 def _write_workflow(root: Path, name: str, content: str) -> None:
     path = root / ".github" / "workflows" / name
     path.parent.mkdir(parents=True, exist_ok=True)
+    if name in {"ci.yml", "osv-scanner.yml"} and "lockfiles=(" not in content:
+        content = content.rstrip() + "\n" + _OSV_LOCKFILES_BLOCK
     path.write_text(content, encoding="utf-8")
+    if name == "ci.yml":
+        osv = path.parent / "osv-scanner.yml"
+        if not osv.exists():
+            osv.write_text(
+                """
+name: OSV Scanner
+on:
+  push:
+    branches: [main]
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo scan
+""".rstrip()
+                + "\n"
+                + _OSV_LOCKFILES_BLOCK,
+                encoding="utf-8",
+            )
 
 
 def test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path: Path) -> None:
@@ -32,7 +64,7 @@ on:
 jobs:
   all-checks-pass:
     name: All required checks pass
-    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
+    runs-on: [self-hosted, Linux, X64, nesseth-org, docker-build]
     steps:
       - run: echo ok
 """,
@@ -229,7 +261,7 @@ on:
 jobs:
   all-checks-pass:
     name: Renamed gate
-    runs-on: [self-hosted, Linux, X64, ai-ml, generic-build]
+    runs-on: [self-hosted, Linux, X64, nesseth-org, docker-build]
     steps:
       - run: echo ok
 """,
@@ -244,14 +276,14 @@ jobs:
     ("runner", "expected"),
     [
         ("ubuntu-latest", "found None"),
-        ("[self-hosted, Linux, X64, ai-ml]", "found ['self-hosted', 'Linux', 'X64', 'ai-ml']"),
+        ("[self-hosted, Linux, X64, nesseth-org]", "found ['self-hosted', 'Linux', 'X64', 'nesseth-org']"),
         (
-            "[self-hosted, Linux, X64, ai-ml, docker-build]",
-            "found ['self-hosted', 'Linux', 'X64', 'ai-ml', 'docker-build']",
+            "[self-hosted, Linux, X64, ai-ml, generic-build]",
+            "found ['self-hosted', 'Linux', 'X64', 'ai-ml', 'generic-build']",
         ),
         (
-            "[self-hosted, Linux, X64, ai-ml, generic-build, nesseth-org]",
-            "found ['self-hosted', 'Linux', 'X64', 'ai-ml', 'generic-build', 'nesseth-org']",
+            "[self-hosted, Linux, X64, nesseth-org, docker-build, generic-build]",
+            "found ['self-hosted', 'Linux', 'X64', 'nesseth-org', 'docker-build', 'generic-build']",
         ),
         ("${{ matrix.os }}", "found None"),
     ],
@@ -280,7 +312,7 @@ jobs:
     errors = _mod.check(tmp_path)
 
     assert any(
-        "required job must run on [self-hosted, Linux, X64, ai-ml, generic-build]" in error
+        "required job must run on [self-hosted, Linux, X64, nesseth-org, docker-build]" in error
         for error in errors
     )
     assert any(expected in error for error in errors)
@@ -309,7 +341,40 @@ jobs:
     errors = _mod.check(tmp_path)
 
     assert any(
-        "required job must run on [self-hosted, Linux, X64, ai-ml, generic-build]" in error
+        "required job must run on [self-hosted, Linux, X64, nesseth-org, docker-build]" in error
         for error in errors
     )
     assert any("required PR job must not define a matrix strategy" in error for error in errors)
+
+
+def test_private_mirror_topology_rejects_missing_gitnexus_osv_lockfile(tmp_path: Path) -> None:
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
+    for workflow in ("ci.yml", "osv-scanner.yml"):
+        path = tmp_path / ".github" / "workflows" / workflow
+        path.write_text(
+            path.read_text(encoding="utf-8").replace(
+                "        docker/gitnexus/package-lock.json\n",
+                "",
+            ),
+            encoding="utf-8",
+        )
+
+    errors = _mod.check(tmp_path)
+
+    assert any("docker/gitnexus/package-lock.json" in error for error in errors)
+
+
+def test_private_mirror_topology_rejects_broadened_osv_lockfile_glob(tmp_path: Path) -> None:
+    test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
+    path = tmp_path / ".github" / "workflows" / "ci.yml"
+    path.write_text(
+        path.read_text(encoding="utf-8").replace(
+            "        docker/gitnexus/package-lock.json\n",
+            "        docker/gitnexus/package-lock.json\n        **/package-lock.json\n",
+        ),
+        encoding="utf-8",
+    )
+
+    errors = _mod.check(tmp_path)
+
+    assert any("unreviewed entries" in error and "**/package-lock.json" in error for error in errors)
