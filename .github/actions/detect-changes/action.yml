@@ -1,7 +1,8 @@
 name: Detect affected areas
 description: >-
   Classify a PR's changed files into CI work lanes (python, frontend, site,
-  scan, deps, mcp_catalog, a2a, a2a_only) so the orchestrator can
+  scan, deps, mcp_catalog, a2a, a2a_only, ci_only, docker_only) so the
+  orchestrator can
   conditionally call only the validation a PR can affect. Outputs fail open
   (everything broad "true") when the diff cannot be computed.
 
@@ -42,6 +43,12 @@ outputs:
   a2a_only:
     description: A2A allowlisted change set safe to skip the broad Python suite.
     value: ${{ steps.classify.outputs.a2a_only }}
+  ci_only:
+    description: CI-only change set safe to run the focused CI contract suite.
+    value: ${{ steps.classify.outputs.ci_only }}
+  docker_only:
+    description: Docker-only change set safe to skip the broad Python suite.
+    value: ${{ steps.classify.outputs.docker_only }}
   ci_review:
     description: Require CI-sensitive file review label.
     value: ${{ steps.classify.outputs.ci_review }}

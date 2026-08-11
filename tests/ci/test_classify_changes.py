@@ -32,11 +32,27 @@ DEFAULT = {
     "mcp_catalog": False,
     "a2a": True,
     "a2a_only": False,
+    "ci_only": False,
+    "docker_only": False,
     "ci_review": True,
 }
 
 
-def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm_lock=False, mcp_catalog=False, a2a=False, a2a_only=False, docker_meta=False, ci_review=False) -> dict[str, bool]:
+def _lanes(
+    python=False,
+    frontend=False,
+    site=False,
+    scan=False,
+    deps=False,
+    npm_lock=False,
+    mcp_catalog=False,
+    a2a=False,
+    a2a_only=False,
+    ci_only=False,
+    docker_only=False,
+    docker_meta=False,
+    ci_review=False,
+) -> dict[str, bool]:
     return {
         "python": python,
         "frontend": frontend,
@@ -48,6 +64,8 @@ def _lanes(python=False, frontend=False, site=False, scan=False, deps=False, npm
         "mcp_catalog": mcp_catalog,
         "a2a": a2a,
         "a2a_only": a2a_only,
+        "ci_only": ci_only,
+        "docker_only": docker_only,
         "ci_review": ci_review,
     }
 
@@ -64,13 +82,32 @@ CASES = {
     "nested lockfile → npm_lock": (["website/package-lock.json"], _lanes(site=True, npm_lock=True)),
     "docker gitnexus lockfile → docker meta + npm_lock": (
         ["docker/gitnexus/package-lock.json"],
-        _lanes(docker_meta=True, npm_lock=True),
+        _lanes(docker_meta=True, npm_lock=True, docker_only=True),
     ),
     "website → site": (["website/docs/intro.md"], _lanes(site=True)),
     # SKILL.md reads like docs, but the skill-doc tests read skills/, so a
     # skill edit must still run Python.
     "skill md → python + site": (["skills/github/SKILL.md"], _lanes(python=True, site=True)),
-    "dockerfile → docker meta": (["Dockerfile"], _lanes(docker_meta=True)),
+    "dockerfile → docker meta": (
+        ["Dockerfile"],
+        _lanes(docker_meta=True, docker_only=True),
+    ),
+    "docker source and tests → focused Docker": (
+        ["Dockerfile", "tests/docker/test_git_lfs_runtime.py"],
+        _lanes(python=True, scan=True, docker_meta=True, docker_only=True),
+    ),
+    "docker test alone → broad Python fallback": (
+        ["tests/docker/test_git_lfs_runtime.py"],
+        _lanes(python=True, scan=True),
+    ),
+    "mixed Docker and product source → broad Python plus Docker": (
+        ["Dockerfile", "run_agent.py"],
+        _lanes(python=True, scan=True, docker_meta=True),
+    ),
+    "removed Dockerfile → broad Python plus Docker": (
+        ["removed\tDockerfile\t"],
+        _lanes(python=True, docker_meta=True),
+    ),
     # Unknown top-level file keeps Python on rather than risk a silent skip.
     "unknown toplevel → python": (["Makefile"], _lanes(python=True)),
     "mixed docs+python → python": (["README.md", "agent/x.py"], _lanes(python=True, scan=True)),
@@ -279,19 +316,19 @@ CASES = {
     ),
     "workflow yml → ci_review + python only": (
         [".github/workflows/typecheck.yml"],
-        _lanes(python=True, ci_review=True),
+        _lanes(python=True, ci_only=True, ci_review=True),
     ),
     "a2a workflow yml → ci_review + python + a2a": (
         [".github/workflows/a2a-plugin.yml"],
-        _lanes(python=True, a2a=True, ci_review=True),
+        _lanes(python=True, a2a=True, ci_only=True, ci_review=True),
     ),
     "actionlint config → ci_review + python only": (
         [".github/actionlint.yaml"],
-        _lanes(python=True, ci_review=True),
+        _lanes(python=True, ci_only=True, ci_review=True),
     ),
     "composite action → ci_review + python only": (
         [".github/actions/retry/action.yml"],
-        _lanes(python=True, ci_review=True),
+        _lanes(python=True, ci_only=True, ci_review=True),
     ),
     # Normal desktop source doesn't trigger ci_review.
     "desktop src → no ci_review": (
@@ -300,8 +337,30 @@ CASES = {
     ),
     # CI config stays in the single always-on job/topology path, not product
     # JS/docs/Docker lanes; empty/blank diffs still fail open to everything.
-    ".github change → python + ci_review": ([".github/workflows/tests.yml"], _lanes(python=True, ci_review=True)),
-    "action change → python + ci_review": ([".github/actions/detect-changes/action.yml"], _lanes(python=True, ci_review=True)),
+    ".github change → focused CI + ci_review": (
+        [".github/workflows/tests.yml"],
+        _lanes(python=True, ci_only=True, ci_review=True),
+    ),
+    "action change → focused CI + ci_review": (
+        [".github/actions/detect-changes/action.yml"],
+        _lanes(python=True, ci_only=True, ci_review=True),
+    ),
+    "CI implementation and tests → focused CI": (
+        [
+            "modified\t.github/workflows/ci.yml\t",
+            "modified\tscripts/ci/classify_changes.py\t",
+            "added\ttests/ci/test_new_contract.py\t",
+        ],
+        _lanes(python=True, scan=True, ci_only=True, ci_review=True),
+    ),
+    "mixed workflow and product source → broad Python": (
+        [".github/workflows/ci.yml", "run_agent.py"],
+        _lanes(python=True, scan=True, ci_review=True),
+    ),
+    "removed workflow → broad Python fallback": (
+        ["removed\t.github/workflows/ci.yml\t"],
+        _lanes(python=True, ci_review=True),
+    ),
     "empty diff → all": ([], DEFAULT),
     "blank lines → all": (["", "  "], DEFAULT),
 }

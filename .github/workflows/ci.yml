@@ -143,7 +143,11 @@ jobs:
           test -f "$RUNNER_TEMP/osv-results.json"
 
       - name: Run Python static checks and tests
-        if: steps.classify.outputs.python == 'true' && steps.classify.outputs.a2a_only != 'true'
+        if: >-
+          steps.classify.outputs.python == 'true' &&
+          steps.classify.outputs.a2a_only != 'true' &&
+          steps.classify.outputs.ci_only != 'true' &&
+          steps.classify.outputs.docker_only != 'true'
         env:
           OPENROUTER_API_KEY: ""
           OPENAI_API_KEY: ""
@@ -162,7 +166,15 @@ jobs:
           source .venv/bin/activate
           ruff check .
           python scripts/check-windows-footguns.py --all
-          scripts/run_tests.sh -j 4
+          scripts/run_tests.sh -j 8
+
+      - name: Run focused CI contract checks
+        if: steps.classify.outputs.ci_only == 'true'
+        run: |
+          set -euo pipefail
+          source .venv/bin/activate
+          ruff check scripts/ci tests/ci
+          scripts/run_tests.sh tests/ci/ -q
 
       - name: Run A2A plugin validation
         if: steps.classify.outputs.a2a == 'true'

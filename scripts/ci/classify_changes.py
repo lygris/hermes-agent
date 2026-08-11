@@ -19,9 +19,14 @@ Lanes:
 * ``a2a``         — focused A2A plugin validation folded into the mirror gate.
 * ``a2a_only``    — changed paths are safe to cover with the focused A2A lane
                    instead of the full Python suite.
+* ``ci_only``     — changed paths are confined to CI implementation/tests and
+                   are safe to cover with the focused CI contract suite.
+* ``docker_only`` — changed paths are confined to Docker source plus Docker
+                   tests and are safe to cover with the Docker validation lane.
 
-Docker is not a lane — it builds on push-to-main and release only,
-never per-PR.
+``docker_meta`` controls the Docker build/test step. ``docker_only`` only
+suppresses the unrelated broad Python suite when that Docker step already
+covers the complete change set.
 
 Contract — *fail open, never closed*. We may run a lane we didn't need, but
 must never skip one a change could break:
@@ -39,6 +44,14 @@ must never skip one a change could break:
   A2A-owned implementation, test, or doc path. Renames, deletes, workflow,
   shared-core, dependency, lockfile, and unclassified changes fall back to the
   broad Python suite.
+* ``ci_only`` is an allowlist: every changed record must be a modified/added
+  path under ``.github/``, ``scripts/ci/``, or ``tests/ci/``. Renames,
+  deletes, product source, dependencies, and unclassified paths fall back to
+  the broad Python suite.
+* ``docker_only`` is an allowlist: every changed record must be a
+  modified/added Docker source or Docker-test path, and at least one Docker
+  source path must be present. Test-only, rename/delete, shared-core, and
+  unclassified changes fall back to the broad Python suite.
 """
 
 from __future__ import annotations
@@ -51,6 +64,7 @@ import sys
 _FRONTEND = ("ui-tui/", "web/", "apps/")  # TS typecheck-matrix packages
 _ROOT_NPM = {"package.json", "package-lock.json"}  # shifts every package's tree
 _DOCKER_META = ("docker/", ".hadolint.yml", "Dockerfile") # docker setup
+_DOCKER_TEST_PATHS = ("tests/docker/",)
 _SITE = ("website/", "skills/", "optional-skills/")  # docs site + skill pages
 # Prose/frontend trees that can't touch Python. skills/ is excluded on purpose.
 _PY_SKIP = ("docs/", "website/") + _FRONTEND
@@ -88,8 +102,9 @@ _A2A_FILES = {
     ".github/workflows/a2a-plugin.yml",
 }
 _A2A_ONLY_FILES = _A2A_FILES - {".github/workflows/a2a-plugin.yml"}
-_A2A_ONLY_STATUSES = {"", "added", "modified", "changed"}
-_CHANGE_STATUSES = _A2A_ONLY_STATUSES | {"removed", "renamed", "copied", "unchanged"}
+_FOCUSED_ONLY_STATUSES = {"", "added", "modified", "changed"}
+_CI_ONLY_PATHS = (".github/", "scripts/ci/", "tests/ci/")
+_CHANGE_STATUSES = _FOCUSED_ONLY_STATUSES | {"removed", "renamed", "copied", "unchanged"}
 _AMBIGUOUS_STATUS = "__ambiguous__"
 _A2A_BROAD_FALLBACK_TOKEN_PREFIXES = (
     "auth",
@@ -207,12 +222,34 @@ def _is_a2a_only_path(p: str) -> bool:
 
 def _is_a2a_only_change(record: tuple[str, str, str]) -> bool:
     status, path, previous = record
-    return status in _A2A_ONLY_STATUSES and not previous and _is_a2a_only_path(path)
+    return status in _FOCUSED_ONLY_STATUSES and not previous and _is_a2a_only_path(path)
+
+
+def _is_ci_only_change(record: tuple[str, str, str]) -> bool:
+    status, path, previous = record
+    return (
+        status in _FOCUSED_ONLY_STATUSES
+        and not previous
+        and path.startswith(_CI_ONLY_PATHS)
+    )
+
+
+def _is_docker_only_path(path: str) -> bool:
+    return path.startswith(_DOCKER_META + _DOCKER_TEST_PATHS)
+
+
+def _is_docker_only_change(record: tuple[str, str, str]) -> bool:
+    status, path, previous = record
+    return (
+        status in _FOCUSED_ONLY_STATUSES
+        and not previous
+        and _is_docker_only_path(path)
+    )
 
 
 def _requires_broad_python(record: tuple[str, str, str]) -> bool:
     status, _path, previous = record
-    return status == _AMBIGUOUS_STATUS or status not in _A2A_ONLY_STATUSES or bool(previous)
+    return status == _AMBIGUOUS_STATUS or status not in _FOCUSED_ONLY_STATUSES or bool(previous)
 
 
 def _is_ci_review(p: str) -> bool:
@@ -238,6 +275,12 @@ def classify(files: list[str]) -> dict[str, bool]:
     records = [_change_record(f) for f in files if f.strip()]
     files = [path for record in records for path in _record_paths(record)]
     a2a_only = bool(records) and all(_is_a2a_only_change(record) for record in records)
+    ci_only = bool(records) and all(_is_ci_only_change(record) for record in records)
+    docker_only = (
+        bool(records)
+        and any(path.startswith(_DOCKER_META) for path in files)
+        and all(_is_docker_only_change(record) for record in records)
+    )
     ret = {
         "python": (not a2a_only)
         and (
@@ -254,6 +297,8 @@ def classify(files: list[str]) -> dict[str, bool]:
         "mcp_catalog": any(_is_mcp_catalog(f) for f in files),
         "a2a": any(_touches_a2a(record) for record in records),
         "a2a_only": a2a_only,
+        "ci_only": ci_only,
+        "docker_only": docker_only,
         "ci_review": any(_is_ci_review(f) for f in files),
     }
     if not files:
@@ -266,6 +311,8 @@ def classify(files: list[str]) -> dict[str, bool]:
         ret["npm_lock"] = True
         ret["a2a"] = True
         ret["a2a_only"] = False
+        ret["ci_only"] = False
+        ret["docker_only"] = False
         ret["ci_review"] = True
 
         # explicitly skip mcp catalog here. it's not needed unless those files are modified.
