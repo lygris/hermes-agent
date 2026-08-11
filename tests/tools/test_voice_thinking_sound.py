@@ -18,9 +18,22 @@ from unittest.mock import patch
 
 import pytest
 
-np = pytest.importorskip(
-    "numpy", reason="numpy is a lazy voice dependency, absent in hermetic CI"
-)
+
+def _import_functional_numpy():
+    np = pytest.importorskip(
+        "numpy", reason="numpy is a lazy voice dependency, absent in hermetic CI"
+    )
+    required = ("abs", "int16", "linspace", "sin")
+    missing = [name for name in required if not hasattr(np, name)]
+    if missing:
+        pytest.skip(
+            f"numpy is present only as a namespace; missing {', '.join(missing)}",
+            allow_module_level=True,
+        )
+    return np
+
+
+np = _import_functional_numpy()
 
 import tools.voice_mode as vm
 

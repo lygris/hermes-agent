@@ -10,6 +10,23 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 
+_NUMPY_ARRAY_API = ("abs", "array", "full", "int16", "linspace", "zeros")
+
+
+def _import_functional_numpy():
+    """Import numpy only when the real array API is present.
+
+    Some hermetic CI images can expose a PEP 420 ``numpy`` namespace without
+    the actual numpy package installed. ``pytest.importorskip("numpy")`` treats
+    that namespace as importable, then tests fail later on missing array APIs.
+    """
+    np = pytest.importorskip("numpy")
+    missing = [name for name in _NUMPY_ARRAY_API if not hasattr(np, name)]
+    if missing:
+        pytest.skip(f"numpy is present only as a namespace; missing {', '.join(missing)}")
+    return np
+
+
 def _non_wsl_proc_version(real_open):
     """Return an open() shim that makes host WSL detection deterministic."""
     def _fake_open(file, *args, **kwargs):
@@ -59,6 +76,9 @@ def mock_sd(monkeypatch):
         import numpy as real_np
     except ImportError:
         real_np = MagicMock()
+    else:
+        if any(not hasattr(real_np, name) for name in _NUMPY_ARRAY_API):
+            real_np = MagicMock()
 
     def _fake_import_audio():
         return mock, real_np
@@ -426,7 +446,7 @@ class TestAudioRecorder:
 
 class TestAudioRecorderStop:
     def test_stop_writes_wav_file(self, mock_sd, temp_voice_dir):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_stream = MagicMock()
         mock_sd.InputStream.return_value = mock_stream
@@ -455,7 +475,7 @@ class TestAudioRecorderStop:
             assert wf.getframerate() == SAMPLE_RATE
 
     def test_stop_returns_none_for_silent_recording(self, mock_sd, temp_voice_dir):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_stream = MagicMock()
         mock_sd.InputStream.return_value = mock_stream
@@ -564,7 +584,7 @@ class TestWhisperHallucinationFilter:
 
 class TestPlayAudioFile:
     def test_play_wav_via_sounddevice(self, monkeypatch, sample_wav):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         # Pin to a non-macOS platform: on macOS WAV output deliberately skips
         # sounddevice (see TestMacOSAudioOutputPolicy), so this path is only
         # exercised off Darwin.
@@ -631,7 +651,7 @@ class TestMacOSAudioOutputPolicy:
 
     def test_play_beep_routes_through_afplay_on_macos(self, monkeypatch):
         """On macOS, beeps synthesize with numpy but play via the tempfile/afplay path."""
-        pytest.importorskip("numpy")
+        _import_functional_numpy()
         monkeypatch.setattr("tools.voice_mode.platform.system", lambda: "Darwin")
 
         def _forbidden_import():
@@ -690,7 +710,7 @@ class TestCleanupTempRecordings:
 
 class TestPlayBeep:
     def test_beep_calls_sounddevice_play(self, mock_sd):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         from tools.voice_mode import play_beep
 
@@ -714,7 +734,7 @@ class TestPlayBeep:
 
 class TestSilenceDetection:
     def test_silence_callback_fires_after_speech_then_silence(self, mock_sd, fake_clock):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         import threading
 
         mock_stream = MagicMock()
@@ -762,7 +782,7 @@ class TestSilenceDetection:
 
     def test_micro_pause_tolerance_during_speech(self, mock_sd, fake_clock):
         """Brief dips below threshold during speech should NOT reset speech tracking."""
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         import threading
 
         mock_stream = MagicMock()
@@ -817,7 +837,7 @@ class TestMaxRecordingCap:
         return callback
 
     def test_cap_fires_one_shot_callback_during_continuous_speech(self, mock_sd, fake_clock):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         import threading
 
         mock_sd.InputStream.return_value = MagicMock()
@@ -862,7 +882,7 @@ class TestMaxRecordingCap:
         recorder.cancel()
 
     def test_disabled_cap_never_fires_on_duration(self, mock_sd, fake_clock):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         import threading
 
         mock_sd.InputStream.return_value = MagicMock()
@@ -919,7 +939,7 @@ class TestContinuousModeFlow:
     """Verify continuous mode: auto-restart after transcription or silence."""
 
     def test_continuous_restart_on_no_speech(self, mock_sd, temp_voice_dir):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_stream = MagicMock()
         mock_sd.InputStream.return_value = mock_stream
@@ -966,7 +986,7 @@ class TestAudioLevelIndicator:
     """Verify current_rms property updates in real-time for UI feedback."""
 
     def test_peak_rms_tracks_maximum(self, mock_sd):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_stream = MagicMock()
         mock_sd.InputStream.return_value = mock_stream
@@ -1002,7 +1022,7 @@ class TestConfigurableSilenceParams:
     """Verify that silence detection params can be configured."""
 
     def test_custom_threshold_and_duration(self, mock_sd, fake_clock):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_stream = MagicMock()
         mock_sd.InputStream.return_value = mock_stream
@@ -1093,7 +1113,7 @@ class TestListenForSpeech:
     TRIP_BLOCKS = 10    # 300ms / 30ms
 
     def _run(self, mock_sd, levels, should_stop=None, **kwargs):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         stream = _FakeInputStream(np, levels)
         mock_sd.InputStream.return_value = stream
         from tools.voice_mode import listen_for_speech
@@ -1159,7 +1179,7 @@ class TestListenForSpeechCapture:
     BLOCK = 480         # 16000 * 0.03
 
     def _run(self, mock_sd, monkeypatch, levels, should_stop=None, **kwargs):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         stream = _FakeInputStream(np, levels)
         mock_sd.InputStream.return_value = stream
         written = {}
@@ -1209,7 +1229,7 @@ class TestFullDuplexListen:
 
     def _run(self, mock_sd, monkeypatch, levels, playing_from=None,
              playing_until=None, should_stop=None, on_trigger=None, **kwargs):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
         stream = _FakeInputStream(np, levels)
         mock_sd.InputStream.return_value = stream
         written = {}
@@ -1347,7 +1367,7 @@ class TestDefaultInputSamplerate:
 
 
     def test_wav_written_at_capture_rate(self, mock_sd, temp_voice_dir):
-        np = pytest.importorskip("numpy")
+        np = _import_functional_numpy()
 
         mock_sd.query_devices.return_value = {"default_samplerate": 48000.0}
         mock_stream = MagicMock()
