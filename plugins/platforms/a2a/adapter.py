@@ -506,6 +506,17 @@ class A2AAdapter(BasePlatformAdapter):
         self._profile_sessions: Dict[tuple[str, str, str], str] = {}
         self._profile_session_locks: Dict[tuple[str, str, str], threading.Lock] = {}
         self._profile_session_locks_guard = threading.Lock()
+        # Route-level admission is intentionally in-memory: a process restart
+        # terminates its forwarded subprocesses, so no live work survives for a
+        # replacement adapter to inherit.  It constrains profile work before a
+        # Hermes CLI subprocess is launched, rather than merely serializing it.
+        self._profile_admission_lock = threading.Lock()
+        self._profile_active_tasks: dict[str, set[str]] = {}
+        self._profile_group_active_tasks: dict[str, set[str]] = {}
+        # A canceled routed task must stop its child promptly; admission is
+        # released only by the worker after that child has exited.
+        self._forward_process_lock = threading.Lock()
+        self._forward_processes: dict[str, subprocess.Popen] = {}
 
         # Pending reply futures, keyed by task_id. Each future resolves to a
         # (state, text) tuple. _pending_order keeps per-context FIFO order so
@@ -782,6 +793,33 @@ class A2AAdapter(BasePlatformAdapter):
                 invalid_from_file = True
                 logger.warning("A2A: invalid A2A_SERVED_AGENTS_FILE entry %r has malformed capabilities", slug)
                 continue
+            raw_session_scope = val.get("session_scope", "context")
+            if not isinstance(raw_session_scope, str) or raw_session_scope not in {"context", "task"}:
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with invalid session_scope", slug)
+                continue
+            try:
+                max_concurrent_tasks = int(val.get("max_concurrent_tasks", 0) or 0)
+                group_max_concurrent_tasks = int(val.get("concurrency_group_max_concurrent", 0) or 0)
+            except (TypeError, ValueError):
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with invalid concurrency limit", slug)
+                continue
+            raw_group = val.get("concurrency_group", "")
+            if not isinstance(raw_group, str):
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with invalid concurrency_group", slug)
+                continue
+            concurrency_group = _clean_slug(raw_group)
+            if (
+                max_concurrent_tasks < 0
+                or group_max_concurrent_tasks < 0
+                or (raw_group and concurrency_group != raw_group)
+                or (group_max_concurrent_tasks and not concurrency_group)
+            ):
+                invalid_from_file = invalid_from_file or fail_closed_on_invalid
+                logger.warning("A2A: ignoring served agent %r with unsafe concurrency settings", slug)
+                continue
             local = bool(val.get("local")) or profile in ("default", self._active_profile)
             tenant = str(val.get("tenant") or slug).strip()
             if tenant:
@@ -811,6 +849,10 @@ class A2AAdapter(BasePlatformAdapter):
                     ),
                     "advertised_toolsets": list(toolsets or []),
                     "timeout": timeout,
+                    "session_scope": raw_session_scope,
+                    "max_concurrent_tasks": max_concurrent_tasks,
+                    "concurrency_group": concurrency_group,
+                    "concurrency_group_max_concurrent": group_max_concurrent_tasks,
                 }
             except (TypeError, ValueError) as exc:
                 if fail_closed_on_invalid:
@@ -1007,6 +1049,77 @@ class A2AAdapter(BasePlatformAdapter):
             return lock
 
     @staticmethod
+    def _route_admission_key(agent: dict) -> str:
+        return str(agent.get("slug") or agent.get("profile") or "default")
+
+    def _acquire_profile_admission(self, agent: dict, task_id: str) -> bool:
+        """Atomically admit one forwarded task under route and group limits."""
+        route_key = self._route_admission_key(agent)
+        route_limit = int(agent.get("max_concurrent_tasks") or 0)
+        group_key = str(agent.get("concurrency_group") or "")
+        group_limit = int(agent.get("concurrency_group_max_concurrent") or 0)
+        with self._profile_admission_lock:
+            route_tasks = self._profile_active_tasks.setdefault(route_key, set())
+            group_tasks = self._profile_group_active_tasks.setdefault(group_key, set()) if group_key else set()
+            if task_id in route_tasks:
+                return False
+            if route_limit and len(route_tasks) >= route_limit:
+                return False
+            if group_limit and len(group_tasks) >= group_limit:
+                return False
+            route_tasks.add(task_id)
+            if group_key:
+                group_tasks.add(task_id)
+            return True
+
+    def _release_profile_admission(self, agent: dict, task_id: str) -> None:
+        route_key = self._route_admission_key(agent)
+        group_key = str(agent.get("concurrency_group") or "")
+        with self._profile_admission_lock:
+            route_tasks = self._profile_active_tasks.get(route_key)
+            if route_tasks:
+                route_tasks.discard(task_id)
+                if not route_tasks:
+                    self._profile_active_tasks.pop(route_key, None)
+            if group_key:
+                group_tasks = self._profile_group_active_tasks.get(group_key)
+                if group_tasks:
+                    group_tasks.discard(task_id)
+                    if not group_tasks:
+                        self._profile_group_active_tasks.pop(group_key, None)
+
+    def _register_forward_process(self, task_id: str, proc: subprocess.Popen) -> None:
+        if not task_id:
+            return
+        with self._forward_process_lock:
+            self._forward_processes[task_id] = proc
+
+    def _unregister_forward_process(self, task_id: str, proc: Optional[subprocess.Popen] = None) -> None:
+        if not task_id:
+            return
+        with self._forward_process_lock:
+            registered = self._forward_processes.get(task_id)
+            if registered is not None and (proc is None or registered is proc):
+                self._forward_processes.pop(task_id, None)
+
+    def _terminate_forward_process(self, task_id: str) -> None:
+        """Ask an active routed Hermes CLI process to exit after cancellation.
+
+        The forwarding worker owns the subsequent wait and admission release so
+        replacement work cannot overlap a still-running model request.
+        """
+        with self._forward_process_lock:
+            proc = self._forward_processes.get(task_id)
+        if proc is None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            pass
+        except Exception:
+            logger.debug("A2A: could not terminate canceled forwarded task %s", task_id, exc_info=True)
+
+    @staticmethod
     def _return_immediately(params: dict) -> bool:
         cfg = (params.get("configuration") or {}) if isinstance(params, dict) else {}
         if not isinstance(cfg, dict):
@@ -1162,34 +1275,37 @@ class A2AAdapter(BasePlatformAdapter):
         started: float,
         lease: Optional[dict] = None,
     ) -> None:
-        with _A2ALeaseKeeper(
-            self.tasks,
-            lease,
-            agent_slug=self._scope_for_agent(agent)[0],
-            tenant=self._scope_for_agent(agent)[1],
-            peer=peer,
-        ) as keeper:
-            try:
+        try:
+            with _A2ALeaseKeeper(
+                self.tasks,
+                lease,
+                agent_slug=self._scope_for_agent(agent)[0],
+                tenant=self._scope_for_agent(agent)[1],
+                peer=peer,
+            ) as keeper:
                 try:
-                    reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
-                except TypeError as exc:
-                    if "unexpected keyword" not in str(exc):
-                        raise
-                    reply, state = self._forward_to_profile(agent, peer, context_id, framed)
-            except Exception as exc:
-                reply, state = security.redact_outbound(f"Profile dispatch failed: {exc}"), protocol.STATE_FAILED
-            if keeper.stale:
-                return
-        self._record_task_outcome(
-            task_id=task_id,
-            context_id=context_id,
-            peer=peer,
-            state=state,
-            reply=reply,
-            started=started,
-            agent=agent,
-            lease=lease,
-        )
+                    try:
+                        reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
+                    except TypeError as exc:
+                        if "unexpected keyword" not in str(exc):
+                            raise
+                        reply, state = self._forward_to_profile(agent, peer, context_id, framed)
+                except Exception as exc:
+                    reply, state = security.redact_outbound(f"Profile dispatch failed: {exc}"), protocol.STATE_FAILED
+                if keeper.stale:
+                    return
+            self._record_task_outcome(
+                task_id=task_id,
+                context_id=context_id,
+                peer=peer,
+                state=state,
+                reply=reply,
+                started=started,
+                agent=agent,
+                lease=lease,
+            )
+        finally:
+            self._release_profile_admission(agent, task_id)
 
     def _finalize_local_task_background(self, pending: dict) -> None:
         state, reply = self._await_reply(pending)
@@ -1309,12 +1425,59 @@ class A2AAdapter(BasePlatformAdapter):
 
         rec = existing_rec or self.tasks.create(task_id, context_id, peer, *scope)
         self._register_inline_push(task_id, params, peer=peer, agent=agent)
-        if continuing:
-            self.tasks.set_state(task_id, protocol.STATE_WORKING)
 
         if not agent.get("local", True):
-            if self._return_immediately(params):
+            if not self._acquire_profile_admission(agent, task_id):
+                if continuing:
+                    return self._task_error(
+                        protocol.ERR_RATE_LIMITED,
+                        f"agent route {agent.get('slug') or 'profile'} is at its configured task capacity",
+                    ), None
+                reply = f"agent route {agent.get('slug') or 'profile'} is at its configured task capacity"
+                self._finalize_terminal_task(
+                    task_id=task_id,
+                    context_id=context_id,
+                    peer=peer,
+                    state=protocol.STATE_REJECTED,
+                    reply=reply,
+                    agent=agent,
+                )
+                return protocol.build_task(
+                    task_id,
+                    context_id,
+                    protocol.STATE_REJECTED,
+                    reply,
+                    created_at=rec["created_iso"],
+                ), None
+            if continuing:
                 self.tasks.set_state(task_id, protocol.STATE_WORKING)
+            background_started = False
+            try:
+                if self._return_immediately(params):
+                    self.tasks.set_state(task_id, protocol.STATE_WORKING)
+                    lease = self.tasks.acquire_lease(
+                        task_id,
+                        f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
+                        None,
+                        *scope,
+                        peer=peer,
+                    )
+                    if lease is None:
+                        return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
+                    started = time.time()
+                    threading.Thread(
+                        target=self._forward_profile_task_background,
+                        args=(agent, peer, context_id, task_id, framed, started, lease),
+                        name=f"a2a-forward-{agent.get('slug') or 'profile'}-{task_id[:8]}",
+                        daemon=True,
+                    ).start()
+                    background_started = True
+                    return protocol.build_task(
+                        task_id,
+                        context_id,
+                        protocol.STATE_WORKING,
+                        created_at=rec["created_iso"],
+                    ), None
                 lease = self.tasks.acquire_lease(
                     task_id,
                     f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
@@ -1325,45 +1488,29 @@ class A2AAdapter(BasePlatformAdapter):
                 if lease is None:
                     return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
                 started = time.time()
-                threading.Thread(
-                    target=self._forward_profile_task_background,
-                    args=(agent, peer, context_id, task_id, framed, started, lease),
-                    name=f"a2a-forward-{agent.get('slug') or 'profile'}-{task_id[:8]}",
-                    daemon=True,
-                ).start()
-                return protocol.build_task(
-                    task_id,
-                    context_id,
-                    protocol.STATE_WORKING,
-                    created_at=rec["created_iso"],
-                ), None
-            lease = self.tasks.acquire_lease(
-                task_id,
-                f"pid:{os.getpid()}:{threading.get_ident()}:{task_id}",
-                None,
-                *scope,
-                peer=peer,
-            )
-            if lease is None:
-                return self._current_task_result(task_id, context_id, rec["created_iso"], scope, peer)
-            started = time.time()
-            try:
-                reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
-            except TypeError as exc:
-                if "unexpected keyword" not in str(exc):
-                    raise
-                reply, state = self._forward_to_profile(agent, peer, context_id, framed)
-            state, reply = self._record_task_outcome(
-                task_id=task_id,
-                context_id=context_id,
-                peer=peer,
-                state=state,
-                reply=reply,
-                started=started,
-                agent=agent,
-                lease=lease,
-            )
-            return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
+                try:
+                    reply, state = self._forward_to_profile(agent, peer, context_id, framed, task_id=task_id, lease=lease)
+                except TypeError as exc:
+                    if "unexpected keyword" not in str(exc):
+                        raise
+                    reply, state = self._forward_to_profile(agent, peer, context_id, framed)
+                state, reply = self._record_task_outcome(
+                    task_id=task_id,
+                    context_id=context_id,
+                    peer=peer,
+                    state=state,
+                    reply=reply,
+                    started=started,
+                    agent=agent,
+                    lease=lease,
+                )
+                return protocol.build_task(task_id, context_id, state, reply, created_at=rec["created_iso"]), None
+            finally:
+                if not background_started:
+                    self._release_profile_admission(agent, task_id)
+
+        if continuing:
+            self.tasks.set_state(task_id, protocol.STATE_WORKING)
 
         if self._loop is None or self._message_handler is None:
             reply = "Agent gateway not ready to accept A2A tasks."
@@ -1545,16 +1692,33 @@ class A2AAdapter(BasePlatformAdapter):
         """
         profile = str(agent.get("profile") or agent.get("slug") or "").strip()
         slug = str(agent.get("slug") or profile or "agent")
-        safe_ctx = _safe_context_slug(context_id)
-        session_title = f"a2a-{slug}-{safe_ctx}"
-        key = (profile or "default", slug, safe_ctx)
+        session_scope = str(agent.get("session_scope") or "context")
+        session_key = _safe_context_slug(task_id if session_scope == "task" and task_id else context_id)
+        session_title = f"a2a-{slug}-{session_key}"
+        # ``hermes chat`` only reveals a newly-created session after its child
+        # exits.  Task-scoped sessions therefore serialize per profile while
+        # that identity is recorded and titled; otherwise two cold starts can
+        # recover each other's most-recent session.  Distinct MTP profiles
+        # retain their intended parallelism.
+        lock_key = session_key if session_scope != "task" else "__task-session-creation__"
+        key = (profile or "default", slug, session_key)
         timeout = int(agent.get("timeout") or _reply_timeout())
 
-        lock = self._forward_lock(key)
+        lock_identity = key if session_scope != "task" else (profile or "default", "__task-session__", lock_key)
+        lock = self._forward_lock(lock_identity)
         with _A2ALeaseKeeper(self.tasks, lease, agent_slug=slug, tenant=str(agent.get("tenant") or ""), peer=peer) as keeper:
             while not lock.acquire(timeout=0.1):
                 if keeper.stale:
                     return "[task lease expired before profile dispatch]", protocol.STATE_FAILED
+                if keeper.active and lease:
+                    rec = self.tasks.get(
+                        str(lease["task_id"]),
+                        slug,
+                        str(agent.get("tenant") or ""),
+                        peer=peer,
+                    )
+                    if not rec or rec["state"] in protocol.TERMINAL_STATES:
+                        return "[task canceled before profile dispatch]", protocol.STATE_FAILED
             try:
                 # The lease can be superseded between the waiter's last
                 # background heartbeat and lock acquisition. Re-attest the
@@ -1604,6 +1768,7 @@ class A2AAdapter(BasePlatformAdapter):
                 env["HERMES_HOME"] = home
             env["HERMES_A2A_PEER"] = peer
             start = time.time()
+            proc: Optional[subprocess.Popen] = None
             try:
                 def launch() -> subprocess.Popen:
                     return subprocess.Popen(
@@ -1629,8 +1794,10 @@ class A2AAdapter(BasePlatformAdapter):
                         if not admitted:
                             return "[task lease expired before profile dispatch]", protocol.STATE_FAILED
                         proc = launch()
+                        self._register_forward_process(task_id, proc)
                 else:
                     proc = launch()
+                    self._register_forward_process(task_id, proc)
             except Exception as e:
                 return security.redact_outbound(f"Profile dispatch failed: {e}"), protocol.STATE_FAILED
             try:
@@ -1649,6 +1816,8 @@ class A2AAdapter(BasePlatformAdapter):
                             return "[profile did not reply in time]", protocol.STATE_FAILED
             except Exception as e:
                 return security.redact_outbound(f"Profile dispatch failed: {e}"), protocol.STATE_FAILED
+            finally:
+                self._unregister_forward_process(task_id, proc)
             if proc.returncode != 0:
                 msg = (stderr or stdout or f"profile exited {proc.returncode}").strip()
                 return security.redact_outbound(msg[-2000:]), protocol.STATE_FAILED
@@ -1903,6 +2072,7 @@ class A2AAdapter(BasePlatformAdapter):
             return protocol.jsonrpc_error(
                 req_id, protocol.ERR_TASK_NOT_CANCELABLE,
                 f"task {task_id} already {rec['state']}")
+        self._terminate_forward_process(task_id)
         self._finalize_terminal_task(
             task_id=task_id,
             context_id=rec["context_id"],
@@ -1911,6 +2081,10 @@ class A2AAdapter(BasePlatformAdapter):
             reply="",
             agent=agent,
         )
+        # A cancellation may race the short lease-admission block that launches
+        # and registers the child.  Retrying after the terminal transition
+        # catches that just-admitted process without releasing capacity early.
+        self._terminate_forward_process(task_id)
         self._turns.reset(rec["context_id"])
         self._resolve_task(task_id, protocol.STATE_CANCELED, "")
         rec = self.tasks.get(task_id, *self._scope_for_agent(agent), peer=peer) or rec

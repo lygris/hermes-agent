@@ -2191,6 +2191,314 @@ class TestMultiAgentRouting:
         assert rec["state"] == protocol.STATE_COMPLETED
         assert rec["reply"] == "work done"
 
+    def test_profile_route_capacity_enforces_per_route_and_shared_group_limits(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {
+                "code-a": {
+                    "profile": "code-a", "tenant": "code-a", "max_concurrent_tasks": 1,
+                    "concurrency_group": "local-mtp", "concurrency_group_max_concurrent": 2,
+                    "session_scope": "task",
+                },
+                "code-b": {
+                    "profile": "code-b", "tenant": "code-b", "max_concurrent_tasks": 1,
+                    "concurrency_group": "local-mtp", "concurrency_group_max_concurrent": 2,
+                    "session_scope": "task",
+                },
+                "infra": {
+                    "profile": "infra", "tenant": "infra", "max_concurrent_tasks": 1,
+                    "concurrency_group": "local-mtp", "concurrency_group_max_concurrent": 2,
+                    "session_scope": "task",
+                },
+            }
+        }))
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_forward(*_args):
+            started.set()
+            assert release.wait(timeout=5)
+            return "done", protocol.STATE_COMPLETED
+
+        adapter._forward_to_profile = fake_forward  # type: ignore
+        code_a, code_b, infra = (adapter._agents[name] for name in ("code-a", "code-b", "infra"))
+
+        def send(agent, text):
+            return adapter._rpc_message_send(1, {
+                "tenant": agent["tenant"],
+                "configuration": {"returnImmediately": True},
+                "message": protocol.text_message(protocol.ROLE_USER, text),
+            }, "peer-x", agent=agent)["result"]
+
+        first = send(code_a, "first")
+        second = send(code_b, "second")
+        assert first["status"]["state"] == protocol.STATE_WORKING
+        assert second["status"]["state"] == protocol.STATE_WORKING
+        assert started.wait(timeout=5)
+
+        rejected = send(infra, "third")
+        assert rejected["status"]["state"] == protocol.STATE_REJECTED
+        assert "configured task capacity" in protocol.extract_text(rejected["status"]["message"])
+
+        release.set()
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if all(adapter.tasks.get(task["id"], *adapter._scope_for_agent(agent))["state"] == protocol.STATE_COMPLETED
+                   for task, agent in ((first, code_a), (second, code_b))):
+                break
+            time.sleep(0.01)
+        assert send(infra, "after-release")["status"]["state"] == protocol.STATE_WORKING
+
+    def test_capacity_rejection_preserves_an_attention_task_for_later_continuation(self):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"code": {"profile": "code", "tenant": "code", "max_concurrent_tasks": 1}}
+        }))
+        agent = adapter._agents["code"]
+        scope = adapter._scope_for_agent(agent)
+        adapter.tasks.create("follow-up", "ctx-follow-up", "peer-x", *scope)
+        adapter.tasks.complete("follow-up", protocol.STATE_INPUT_REQUIRED, "Which repo?")
+        assert adapter._acquire_profile_admission(agent, "running")
+
+        message = protocol.text_message(protocol.ROLE_USER, "the repo", context_id="ctx-follow-up")
+        message["taskId"] = "follow-up"
+        terminal, pending = adapter._prepare_task(
+            {"tenant": "code", "message": message}, "peer-x", agent=agent,
+        )
+
+        assert pending is None
+        assert terminal["__a2a_task_error__"]["code"] == protocol.ERR_RATE_LIMITED
+        assert adapter.tasks.get("follow-up", *scope, peer="peer-x")["state"] == protocol.STATE_INPUT_REQUIRED
+
+    def test_task_scoped_profile_sessions_resume_only_the_same_task(self, monkeypatch):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"code": {"profile": "code", "tenant": "code", "session_scope": "task"}}
+        }))
+        agent = adapter._agents["code"]
+        titles = []
+        commands = []
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, timeout=None):
+                return "done", ""
+
+        monkeypatch.setattr("plugins.platforms.a2a.adapter._profile_home", lambda _profile: None)
+        monkeypatch.setattr("plugins.platforms.a2a.adapter.subprocess.Popen", lambda cmd, **_kwargs: commands.append(cmd) or FakeProc())
+        monkeypatch.setattr(adapter, "_lookup_forward_session", lambda _profile, title: titles.append(title) or f"session-{title}")
+
+        assert adapter._forward_to_profile(agent, "peer", "shared-context", "one", task_id="task-a")[0] == "done"
+        assert adapter._forward_to_profile(agent, "peer", "shared-context", "two", task_id="task-a")[0] == "done"
+        assert adapter._forward_to_profile(agent, "peer", "shared-context", "three", task_id="task-b")[0] == "done"
+
+        assert titles == ["a2a-code-task-a", "a2a-code-task-a", "a2a-code-task-b"]
+        assert commands[0][commands[0].index("--resume") + 1] == "session-a2a-code-task-a"
+        assert commands[1][commands[1].index("--resume") + 1] == "session-a2a-code-task-a"
+        assert commands[2][commands[2].index("--resume") + 1] == "session-a2a-code-task-b"
+
+    def test_task_scoped_cold_starts_serialize_per_profile_until_titled(self, monkeypatch):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"code": {"profile": "code", "tenant": "code", "session_scope": "task"}}
+        }))
+        agent = adapter._agents["code"]
+        first_started = threading.Event()
+        second_started = threading.Event()
+        first_release = threading.Event()
+        second_release = threading.Event()
+        launches = []
+        titled = []
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self, index):
+                self.index = index
+
+            def communicate(self, timeout=None):
+                (first_started if self.index == 1 else second_started).set()
+                assert (first_release if self.index == 1 else second_release).wait(timeout=5)
+                return "done", ""
+
+        def fake_popen(*_args, **_kwargs):
+            proc = FakeProc(len(launches) + 1)
+            launches.append(proc)
+            return proc
+
+        monkeypatch.setattr("plugins.platforms.a2a.adapter._profile_home", lambda _profile: None)
+        monkeypatch.setattr("plugins.platforms.a2a.adapter.subprocess.Popen", fake_popen)
+        monkeypatch.setattr(adapter, "_lookup_forward_session", lambda *_args: "")
+        monkeypatch.setattr(adapter, "_latest_a2a_session", lambda _profile, _start: f"session-{len(titled) + 1}")
+        monkeypatch.setattr(adapter, "_title_forward_session", lambda _profile, session, title: titled.append((session, title)))
+        results = []
+
+        def forward(task_id):
+            results.append(adapter._forward_to_profile(agent, "peer", "shared", task_id, task_id=task_id))
+
+        first = threading.Thread(target=forward, args=("task-a",))
+        second = threading.Thread(target=forward, args=("task-b",))
+        first.start()
+        assert first_started.wait(timeout=5)
+        second.start()
+        time.sleep(0.05)
+        assert len(launches) == 1
+        first_release.set()
+        assert second_started.wait(timeout=5)
+        second_release.set()
+        first.join(timeout=5)
+        second.join(timeout=5)
+
+        assert results == [("done", protocol.STATE_COMPLETED), ("done", protocol.STATE_COMPLETED)]
+        assert titled == [
+            ("session-1", "a2a-code-task-a"),
+            ("session-2", "a2a-code-task-b"),
+        ]
+
+    def test_cancel_terminates_profile_child_before_releasing_route_capacity(self, monkeypatch):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {"code": {"profile": "code", "tenant": "code", "max_concurrent_tasks": 1}}
+        }))
+        agent = adapter._agents["code"]
+        started = threading.Event()
+        terminated = threading.Event()
+        launches = []
+
+        class FakeProc:
+            def __init__(self, blocked):
+                self.blocked = blocked
+                self.returncode = 0
+
+            def communicate(self, timeout=None):
+                if self.blocked:
+                    started.set()
+                    assert terminated.wait(timeout=5)
+                    return "", "canceled"
+                return "replacement done", ""
+
+            def terminate(self):
+                self.returncode = -15
+                terminated.set()
+
+        def fake_popen(*_args, **_kwargs):
+            proc = FakeProc(blocked=not launches)
+            launches.append(proc)
+            return proc
+
+        monkeypatch.setattr("plugins.platforms.a2a.adapter._profile_home", lambda _profile: None)
+        monkeypatch.setattr("plugins.platforms.a2a.adapter.subprocess.Popen", fake_popen)
+        monkeypatch.setattr(adapter, "_lookup_forward_session", lambda *_args: "existing-session")
+
+        def send(text):
+            return adapter._rpc_message_send(1, {
+                "tenant": "code",
+                "configuration": {"returnImmediately": True},
+                "message": protocol.text_message(protocol.ROLE_USER, text),
+            }, "peer", agent=agent)["result"]
+
+        first = send("slow")
+        assert first["status"]["state"] == protocol.STATE_WORKING
+        assert started.wait(timeout=5)
+        canceled = adapter._rpc_tasks_cancel(2, {"taskId": first["id"], "tenant": "code"}, peer="peer", agent=agent)
+        assert canceled["result"]["status"]["state"] == protocol.STATE_CANCELED
+        assert terminated.wait(timeout=2)
+
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with adapter._profile_admission_lock:
+                if not adapter._profile_active_tasks:
+                    break
+            time.sleep(0.01)
+        with adapter._profile_admission_lock:
+            assert not adapter._profile_active_tasks
+        replacement = send("replacement")
+        assert replacement["status"]["state"] == protocol.STATE_WORKING
+
+    def test_cancel_queued_task_releases_shared_capacity_without_waiting_for_lease_heartbeat(self, monkeypatch):
+        from plugins.platforms.a2a.adapter import A2AAdapter
+        from gateway.config import PlatformConfig
+
+        adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
+            "agents": {
+                "code": {
+                    "profile": "code", "tenant": "code", "session_scope": "task",
+                    "max_concurrent_tasks": 2, "concurrency_group": "local-mtp",
+                    "concurrency_group_max_concurrent": 2,
+                },
+                "infra": {
+                    "profile": "infra", "tenant": "infra", "session_scope": "task",
+                    "max_concurrent_tasks": 1, "concurrency_group": "local-mtp",
+                    "concurrency_group_max_concurrent": 2,
+                },
+            }
+        }))
+        code, infra = adapter._agents["code"], adapter._agents["infra"]
+        started = threading.Event()
+        release = threading.Event()
+        launches = []
+
+        class FakeProc:
+            returncode = 0
+
+            def __init__(self, blocked):
+                self.blocked = blocked
+
+            def communicate(self, timeout=None):
+                if self.blocked:
+                    started.set()
+                    assert release.wait(timeout=5)
+                return "done", ""
+
+        def fake_popen(*_args, **_kwargs):
+            proc = FakeProc(blocked=not launches)
+            launches.append(proc)
+            return proc
+
+        monkeypatch.setattr("plugins.platforms.a2a.adapter._profile_home", lambda _profile: None)
+        monkeypatch.setattr("plugins.platforms.a2a.adapter.subprocess.Popen", fake_popen)
+        monkeypatch.setattr(adapter, "_lookup_forward_session", lambda *_args: "existing-session")
+
+        def send(agent, text):
+            return adapter._rpc_message_send(1, {
+                "tenant": agent["tenant"],
+                "configuration": {"returnImmediately": True},
+                "message": protocol.text_message(protocol.ROLE_USER, text),
+            }, "peer", agent=agent)["result"]
+
+        first = send(code, "first")
+        assert first["status"]["state"] == protocol.STATE_WORKING
+        assert started.wait(timeout=5)
+        queued = send(code, "queued")
+        assert queued["status"]["state"] == protocol.STATE_WORKING
+        time.sleep(0.05)
+        assert len(launches) == 1
+        assert send(infra, "blocked") ["status"]["state"] == protocol.STATE_REJECTED
+
+        canceled = adapter._rpc_tasks_cancel(2, {"taskId": queued["id"], "tenant": "code"}, peer="peer", agent=code)
+        assert canceled["result"]["status"]["state"] == protocol.STATE_CANCELED
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with adapter._profile_admission_lock:
+                group_tasks = set(adapter._profile_group_active_tasks.get("local-mtp", set()))
+            if group_tasks == {first["id"]}:
+                break
+            time.sleep(0.01)
+        assert group_tasks == {first["id"]}
+        assert send(infra, "admitted") ["status"]["state"] == protocol.STATE_WORKING
+        release.set()
+
     def test_root_return_immediately_returns_working_then_completes(self):
         from plugins.platforms.a2a.adapter import A2AAdapter
         from gateway.config import PlatformConfig
