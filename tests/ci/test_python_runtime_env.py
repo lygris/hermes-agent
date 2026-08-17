@@ -1,0 +1,93 @@
+"""Behavioral tests for the hermetic Python runtime environment."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from scripts.ci.python_runtime_env import resolve_python_shared_library_dir
+
+
+def _linux_vars(libdir: Path, library: str = "libpython3.11.so.1.0") -> dict[str, str]:
+    return {
+        "LIBDIR": str(libdir),
+        "INSTSONAME": library,
+        "LDLIBRARY": "libpython3.11.so",
+    }
+
+
+def test_returns_verified_setup_python_library_directory(tmp_path: Path) -> None:
+    libdir = tmp_path / "python" / "lib"
+    libdir.mkdir(parents=True)
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    assert resolve_python_shared_library_dir(
+        platform="linux",
+        config_vars=_linux_vars(libdir),
+    ) == str(libdir)
+
+
+def test_returns_none_when_interpreter_has_no_shared_library(tmp_path: Path) -> None:
+    libdir = tmp_path / "python" / "lib"
+    libdir.mkdir(parents=True)
+
+    assert (
+        resolve_python_shared_library_dir(
+            platform="linux",
+            config_vars=_linux_vars(libdir),
+            executable=str(tmp_path / "missing-python"),
+        )
+        is None
+    )
+
+
+def test_finds_relocated_setup_python_library_beside_real_executable(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runner" / "_work" / "_tool" / "Python" / "3.11.15" / "x64"
+    executable = runtime / "bin" / "python3.11"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"python")
+    libdir = runtime / "lib"
+    libdir.mkdir()
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    assert resolve_python_shared_library_dir(
+        platform="linux",
+        config_vars=_linux_vars(tmp_path / "compiled-prefix" / "lib"),
+        executable=str(executable),
+    ) == str(libdir)
+
+
+def test_rejects_library_symlink_that_escapes_configured_directory(
+    tmp_path: Path,
+) -> None:
+    libdir = tmp_path / "python" / "lib"
+    libdir.mkdir(parents=True)
+    outside = tmp_path / "outside-libpython.so"
+    outside.write_bytes(b"shared-library")
+    (libdir / "libpython3.11.so.1.0").symlink_to(outside)
+
+    assert (
+        resolve_python_shared_library_dir(
+            platform="linux",
+            config_vars=_linux_vars(libdir),
+            executable=str(tmp_path / "missing-python"),
+        )
+        is None
+    )
+
+
+def test_does_not_set_linux_loader_environment_on_other_platforms(
+    tmp_path: Path,
+) -> None:
+    libdir = tmp_path / "python" / "lib"
+    libdir.mkdir(parents=True)
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    assert (
+        resolve_python_shared_library_dir(
+            platform="darwin",
+            config_vars=_linux_vars(libdir),
+        )
+        is None
+    )
