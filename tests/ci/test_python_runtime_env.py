@@ -85,6 +85,27 @@ def test_finds_library_beside_base_executable_when_venv_interpreter_is_copy(
     ) == str(libdir)
 
 
+def test_finds_library_beside_base_prefix_when_base_executable_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    base_prefix = tmp_path / "runner" / "_work" / "_tool" / "Python" / "3.11.15" / "x64"
+    libdir = base_prefix / "lib"
+    libdir.mkdir(parents=True)
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    venv_executable = tmp_path / "repo" / ".venv" / "bin" / "python"
+    venv_executable.parent.mkdir(parents=True)
+    venv_executable.write_bytes(b"copied-python")
+
+    assert resolve_python_shared_library_dir(
+        platform="linux",
+        config_vars=_linux_vars(tmp_path / "compiled-prefix" / "lib"),
+        executable=str(venv_executable),
+        base_executable=str(tmp_path / "missing-base-python"),
+        base_prefix=str(base_prefix),
+    ) == str(libdir)
+
+
 def test_rejects_library_symlink_that_escapes_configured_directory(
     tmp_path: Path,
 ) -> None:

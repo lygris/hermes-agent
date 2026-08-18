@@ -23,6 +23,7 @@ def resolve_python_shared_library_dir(
     config_vars: Mapping[str, Any] | None = None,
     executable: str = sys.executable,
     base_executable: str | None = None,
+    base_prefix: str | None = None,
 ) -> str | None:
     """Return the selected Linux interpreter's verified libpython directory.
 
@@ -52,8 +53,11 @@ def resolve_python_shared_library_dir(
         candidates.append(Path(executable).resolve(strict=True).parent.parent / "lib")
     except (OSError, RuntimeError):
         pass
-    if base_executable is None and executable == sys.executable:
-        base_executable = getattr(sys, "_base_executable", None)
+    if executable == sys.executable:
+        if base_executable is None:
+            base_executable = getattr(sys, "_base_executable", None)
+        if base_prefix is None:
+            base_prefix = getattr(sys, "base_prefix", None)
     if isinstance(base_executable, str) and base_executable:
         try:
             candidates.append(
@@ -61,6 +65,8 @@ def resolve_python_shared_library_dir(
             )
         except (OSError, RuntimeError):
             pass
+    if isinstance(base_prefix, str) and base_prefix:
+        candidates.append(Path(base_prefix) / "lib")
     libdir_value = values.get("LIBDIR")
     if isinstance(libdir_value, str) and libdir_value:
         candidates.append(Path(libdir_value))
