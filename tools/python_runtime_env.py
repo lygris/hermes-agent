@@ -36,6 +36,7 @@ def prepend_verified_python_library_path(
     runtime_dir = resolve_python_shared_library_dir(
         platform=platform,
         executable=executable,
+        probe_env=result,
     )
     if runtime_dir is not None:
         existing = result.get("LD_LIBRARY_PATH")
@@ -45,7 +46,10 @@ def prepend_verified_python_library_path(
     return result
 
 
-def _selected_runtime_metadata(executable: str) -> dict[str, Any] | None:
+def _selected_runtime_metadata(
+    executable: str,
+    probe_env: Mapping[str, str] | None = None,
+) -> dict[str, Any] | None:
     """Read sysconfig metadata from an alternate Python executable."""
     try:
         current = Path(sys.executable).resolve()
@@ -70,7 +74,11 @@ def _selected_runtime_metadata(executable: str) -> dict[str, Any] | None:
             text=True,
             timeout=5,
             stdin=subprocess.DEVNULL,
-            env=delegated_child_subprocess_env(),
+            env=(
+                dict(probe_env)
+                if probe_env is not None
+                else delegated_child_subprocess_env()
+            ),
         )
         if result.returncode != 0:
             return None
@@ -91,6 +99,7 @@ def resolve_python_shared_library_dir(
     executable: str = sys.executable,
     base_executable: str | None = None,
     base_prefix: str | None = None,
+    probe_env: Mapping[str, str] | None = None,
 ) -> str | None:
     """Return the selected Linux interpreter's verified libpython directory."""
     if not platform.startswith("linux"):
@@ -98,7 +107,7 @@ def resolve_python_shared_library_dir(
 
     selected_metadata = None
     if config_vars is None:
-        selected_metadata = _selected_runtime_metadata(executable)
+        selected_metadata = _selected_runtime_metadata(executable, probe_env)
         if selected_metadata is None:
             return None
         config_vars = selected_metadata.get("config_vars") or None

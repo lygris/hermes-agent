@@ -234,3 +234,42 @@ def test_alternate_python_metadata_is_used_for_runtime_resolution(
         platform="linux",
         executable=str(executable),
     ) == str(libdir)
+
+
+def test_alternate_python_probe_receives_explicit_loader_path(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import tools.python_runtime_env as runtime_env
+
+    executable = tmp_path / "python312" / "bin" / "python3.12"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"python")
+    libdir = executable.parent.parent / "lib"
+    libdir.mkdir()
+    (libdir / "libpython3.12.so.1.0").write_bytes(b"shared-library")
+    metadata = {
+        "config_vars": {
+            "INSTSONAME": "libpython3.12.so.1.0",
+            "LDLIBRARY": "libpython3.12.so",
+            "LIBDIR": "/stale/python311/lib",
+        },
+        "base_executable": str(executable),
+        "base_prefix": str(executable.parent.parent),
+    }
+    captured = {}
+    monkeypatch.setattr(
+        runtime_env.subprocess,
+        "run",
+        lambda *args, **kwargs: (
+            captured.update(kwargs)
+            or SimpleNamespace(returncode=0, stdout=json.dumps(metadata))
+        ),
+    )
+
+    result = prepend_verified_python_library_path(
+        {"LD_LIBRARY_PATH": "/explicit/lib"},
+        executable=str(executable),
+    )
+    assert result["LD_LIBRARY_PATH"] == f"{libdir}:/explicit/lib"
+    assert captured["env"]["LD_LIBRARY_PATH"] == "/explicit/lib"
