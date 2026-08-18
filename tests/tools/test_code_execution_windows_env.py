@@ -574,6 +574,22 @@ class TestChildStdioIsUtf8:
             "UnicodeEncodeError."
         )
 
+    def test_loader_path_is_rederived_after_env_scrub(self, monkeypatch):
+        """Only the resolver-verified runtime directory may reach the child."""
+        import tools.code_execution_tool as cet
+        import scripts.ci.python_runtime_env as runtime_env
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        monkeypatch.setattr(
+            runtime_env,
+            "resolve_python_shared_library_dir",
+            lambda **_: "/verified/python/lib",
+        )
+        assert cet._resolve_verified_python_runtime_dir(sys.executable) == "/verified/python/lib"
+
+        source = open(cet.__file__, encoding="utf-8").read()
+        assert 'child_env["LD_LIBRARY_PATH"] = _runtime_libdir' in source
+
 
     def test_live_child_can_print_non_ascii(self):
         """Live regression: spawn a Python child with the same env

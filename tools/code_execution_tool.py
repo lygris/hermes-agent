@@ -299,6 +299,28 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
     return scrubbed
 
 
+def _resolve_verified_python_runtime_dir(python_path: str) -> Optional[str]:
+    """Resolve only the selected Python's verified shared-library directory.
+
+    ``_scrub_child_env`` intentionally drops caller-controlled loader paths.
+    A relocated setup-python interpreter still needs its own ``libpython``
+    directory, so restore the value only after the scrub and only from the
+    fail-closed resolver used by the hermetic test runner.
+    """
+    if _IS_WINDOWS:
+        return None
+    try:
+        from scripts.ci.python_runtime_env import resolve_python_shared_library_dir
+
+        return resolve_python_shared_library_dir(
+            platform=sys.platform,
+            executable=python_path,
+        )
+    except Exception:
+        logger.debug("Could not resolve the selected Python runtime library", exc_info=True)
+        return None
+
+
 def check_sandbox_requirements() -> bool:
     """Code execution sandbox requires a POSIX OS for Unix domain sockets."""
     if not SANDBOX_AVAILABLE:
@@ -1490,6 +1512,9 @@ def execute_code(
         # Env scrubbing and tool whitelist apply identically in both modes.
         _mode = _get_execution_mode()
         _child_python = _resolve_child_python(_mode)
+        _runtime_libdir = _resolve_verified_python_runtime_dir(_child_python)
+        if _runtime_libdir is not None:
+            child_env["LD_LIBRARY_PATH"] = _runtime_libdir
         _child_cwd = _resolve_child_cwd(_mode, tmpdir, task_id=task_id or "")
         _script_path = os.path.join(tmpdir, "script.py")
 
