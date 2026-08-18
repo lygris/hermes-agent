@@ -205,7 +205,12 @@ _WINDOWS_ESSENTIAL_ENV_VARS = frozenset({
 })
 
 
-def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
+def _scrub_child_env(
+    source_env,
+    is_passthrough=None,
+    is_windows=None,
+    runtime_python=None,
+):
     """Produce the scrubbed child-process env for execute_code.
 
     Rules (order matters):
@@ -221,7 +226,8 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
       6. On POSIX, when the live process environment is scrubbed, restore only
          the selected interpreter's resolver-verified loader directory. This
          keeps relocated setup-python interpreters runnable without forwarding
-         caller-controlled loader paths.
+         caller-controlled loader paths. If the selected interpreter cannot be
+         verified, no loader path is added.
 
     Extracted into a helper so tests can exercise the logic without
     spawning a subprocess.
@@ -307,7 +313,8 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
     # retain the historical scrub semantics, and the value itself is derived
     # from the selected interpreter by the fail-closed resolver below.
     if source_env is os.environ and not is_windows:
-        runtime_dir = _resolve_verified_python_runtime_dir(sys.executable)
+        runtime_python = runtime_python or sys.executable
+        runtime_dir = _resolve_verified_python_runtime_dir(runtime_python)
         if runtime_dir is not None:
             scrubbed["LD_LIBRARY_PATH"] = runtime_dir
     return scrubbed
@@ -1474,7 +1481,9 @@ def execute_code(
         # OS-essential allowlist (SYSTEMROOT, WINDIR, COMSPEC, ...) is also
         # passed through — without those, the child can't create a socket
         # or spawn a subprocess.  See ``_scrub_child_env`` for the rules.
-        child_env = _scrub_child_env(os.environ)
+        _mode = _get_execution_mode()
+        _child_python = _resolve_child_python(_mode)
+        child_env = _scrub_child_env(os.environ, runtime_python=_child_python)
         child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
         child_env["HERMES_RPC_TOKEN"] = rpc_token
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1524,11 +1533,6 @@ def execute_code(
         #   - project: user's venv python + session's working directory, so
         #              project deps like pandas and user files resolve.
         # Env scrubbing and tool whitelist apply identically in both modes.
-        _mode = _get_execution_mode()
-        _child_python = _resolve_child_python(_mode)
-        _runtime_libdir = _resolve_verified_python_runtime_dir(_child_python)
-        if _runtime_libdir is not None:
-            child_env["LD_LIBRARY_PATH"] = _runtime_libdir
         _child_cwd = _resolve_child_cwd(_mode, tmpdir, task_id=task_id or "")
         _script_path = os.path.join(tmpdir, "script.py")
 

@@ -125,6 +125,23 @@ def test_rejects_library_symlink_that_escapes_configured_directory(
     )
 
 
+def test_rejects_library_directory_containing_loader_path_separator(
+    tmp_path: Path,
+) -> None:
+    libdir = tmp_path / "python:unsafe" / "lib"
+    libdir.mkdir(parents=True)
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    assert (
+        resolve_python_shared_library_dir(
+            platform="linux",
+            config_vars=_linux_vars(libdir),
+            executable=str(tmp_path / "missing-python"),
+        )
+        is None
+    )
+
+
 def test_does_not_set_linux_loader_environment_on_other_platforms(
     tmp_path: Path,
 ) -> None:

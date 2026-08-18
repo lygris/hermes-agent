@@ -79,6 +79,11 @@ def resolve_python_shared_library_dir(
             continue
         if libdir in seen or not libdir.is_dir():
             continue
+        # ``LD_LIBRARY_PATH`` uses ':' as its POSIX path separator.  A
+        # directory containing it would be emitted as multiple search paths,
+        # so fail closed rather than changing the loader search scope.
+        if ":" in str(libdir):
+            continue
         seen.add(libdir)
 
         for name in safe_names:

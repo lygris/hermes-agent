@@ -577,18 +577,28 @@ class TestChildStdioIsUtf8:
     def test_loader_path_is_rederived_after_env_scrub(self, monkeypatch):
         """Only the resolver-verified runtime directory may reach the child."""
         import tools.code_execution_tool as cet
-        import scripts.ci.python_runtime_env as runtime_env
 
         monkeypatch.setattr(cet, "_IS_WINDOWS", False)
         monkeypatch.setattr(
-            runtime_env,
-            "resolve_python_shared_library_dir",
-            lambda **_: "/verified/python/lib",
+            cet,
+            "_resolve_verified_python_runtime_dir",
+            lambda python_path: "/verified/python/lib" if python_path == "/selected/python" else None,
         )
-        assert cet._resolve_verified_python_runtime_dir(sys.executable) == "/verified/python/lib"
+        scrubbed = cet._scrub_child_env(
+            os.environ,
+            is_passthrough=_no_passthrough,
+            is_windows=False,
+            runtime_python="/selected/python",
+        )
+        assert scrubbed["LD_LIBRARY_PATH"] == "/verified/python/lib"
 
-        source = open(cet.__file__, encoding="utf-8").read()
-        assert 'child_env["LD_LIBRARY_PATH"] = _runtime_libdir' in source
+        unverified = cet._scrub_child_env(
+            os.environ,
+            is_passthrough=_no_passthrough,
+            is_windows=False,
+            runtime_python="/unverified/python",
+        )
+        assert "LD_LIBRARY_PATH" not in unverified
 
 
     def test_live_child_can_print_non_ascii(self):
