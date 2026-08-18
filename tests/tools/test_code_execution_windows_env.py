@@ -604,7 +604,7 @@ class TestChildStdioIsUtf8:
 
     def test_selected_runtime_metadata_is_bound_to_resolver(self, monkeypatch):
         """Different project interpreters must supply their own sysconfig data."""
-        import scripts.ci.python_runtime_env as runtime_env
+        import tools.python_runtime_env as runtime_env
         import tools.code_execution_tool as cet
 
         monkeypatch.setattr(cet, "_IS_WINDOWS", False)

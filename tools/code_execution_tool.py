@@ -372,7 +372,7 @@ def _resolve_verified_python_runtime_dir(python_path: str) -> Optional[str]:
     if _IS_WINDOWS:
         return None
     try:
-        from scripts.ci.python_runtime_env import resolve_python_shared_library_dir
+        from tools.python_runtime_env import resolve_python_shared_library_dir
 
         metadata = _read_selected_python_runtime_metadata(python_path)
         if python_path != sys.executable and metadata is None:
