@@ -218,6 +218,10 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
       5. On Windows, a small OS-essential allowlist passes by exact name
          — without these the child can't even create a socket or spawn a
          subprocess.
+      6. On POSIX, when the live process environment is scrubbed, restore only
+         the selected interpreter's resolver-verified loader directory. This
+         keeps relocated setup-python interpreters runnable without forwarding
+         caller-controlled loader paths.
 
     Extracted into a helper so tests can exercise the logic without
     spawning a subprocess.
@@ -296,6 +300,16 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
             scrubbed = scrub_kanban_env(scrubbed)
     except Exception:
         pass
+
+    # A relocated setup-python interpreter can require its sibling libpython
+    # directory even after the normal environment scrub.  Only apply this to
+    # the live process environment: synthetic mappings used by callers/tests
+    # retain the historical scrub semantics, and the value itself is derived
+    # from the selected interpreter by the fail-closed resolver below.
+    if source_env is os.environ and not is_windows:
+        runtime_dir = _resolve_verified_python_runtime_dir(sys.executable)
+        if runtime_dir is not None:
+            scrubbed["LD_LIBRARY_PATH"] = runtime_dir
     return scrubbed
 
 
