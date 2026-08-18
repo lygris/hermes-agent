@@ -62,6 +62,29 @@ def test_finds_relocated_setup_python_library_beside_real_executable(
     ) == str(libdir)
 
 
+def test_finds_library_beside_base_executable_when_venv_interpreter_is_copy(
+    tmp_path: Path,
+) -> None:
+    runtime = tmp_path / "runner" / "_work" / "_tool" / "Python" / "3.11.15" / "x64"
+    base_executable = runtime / "bin" / "python3.11"
+    base_executable.parent.mkdir(parents=True)
+    base_executable.write_bytes(b"python")
+    libdir = runtime / "lib"
+    libdir.mkdir()
+    (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+
+    venv_executable = tmp_path / "repo" / ".venv" / "bin" / "python"
+    venv_executable.parent.mkdir(parents=True)
+    venv_executable.write_bytes(b"copied-python")
+
+    assert resolve_python_shared_library_dir(
+        platform="linux",
+        config_vars=_linux_vars(tmp_path / "compiled-prefix" / "lib"),
+        executable=str(venv_executable),
+        base_executable=str(base_executable),
+    ) == str(libdir)
+
+
 def test_rejects_library_symlink_that_escapes_configured_directory(
     tmp_path: Path,
 ) -> None:

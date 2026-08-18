@@ -22,8 +22,15 @@ def resolve_python_shared_library_dir(
     platform: str = sys.platform,
     config_vars: Mapping[str, Any] | None = None,
     executable: str = sys.executable,
+    base_executable: str | None = None,
 ) -> str | None:
-    """Return the selected Linux interpreter's verified libpython directory."""
+    """Return the selected Linux interpreter's verified libpython directory.
+
+    A virtual environment may contain a copied or hard-linked interpreter, so
+    its path is not always enough to locate the runtime library.  When the
+    resolver is called for the process interpreter, also inspect Python's
+    recorded base executable before falling back to compiled ``LIBDIR``.
+    """
 
     if not platform.startswith("linux"):
         return None
@@ -45,6 +52,15 @@ def resolve_python_shared_library_dir(
         candidates.append(Path(executable).resolve(strict=True).parent.parent / "lib")
     except (OSError, RuntimeError):
         pass
+    if base_executable is None and executable == sys.executable:
+        base_executable = getattr(sys, "_base_executable", None)
+    if isinstance(base_executable, str) and base_executable:
+        try:
+            candidates.append(
+                Path(base_executable).resolve(strict=True).parent.parent / "lib"
+            )
+        except (OSError, RuntimeError):
+            pass
     libdir_value = values.get("LIBDIR")
     if isinstance(libdir_value, str) and libdir_value:
         candidates.append(Path(libdir_value))
@@ -71,7 +87,9 @@ def resolve_python_shared_library_dir(
 
 
 def main() -> int:
-    library_dir = resolve_python_shared_library_dir()
+    library_dir = resolve_python_shared_library_dir(
+        base_executable=getattr(sys, "_base_executable", None)
+    )
     if library_dir is not None:
         print(library_dir)
     return 0
