@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
 from pathlib import Path
 
 from tools.python_runtime_env import (
@@ -195,3 +197,40 @@ def test_child_loader_path_is_bound_to_python_and_preserves_explicit_path(
         {"LD_LIBRARY_PATH": "/explicit/lib"},
         executable="/opt/bin/node",
     )["LD_LIBRARY_PATH"] == "/explicit/lib"
+
+
+def test_alternate_python_metadata_is_used_for_runtime_resolution(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    import tools.python_runtime_env as runtime_env
+
+    runtime = tmp_path / "python312"
+    executable = runtime / "bin" / "python3.12"
+    executable.parent.mkdir(parents=True)
+    executable.write_bytes(b"python")
+    libdir = runtime / "lib"
+    libdir.mkdir()
+    (libdir / "libpython3.12.so.1.0").write_bytes(b"shared-library")
+    metadata = {
+        "config_vars": {
+            "INSTSONAME": "libpython3.12.so.1.0",
+            "LDLIBRARY": "libpython3.12.so",
+            "LIBDIR": "/stale/python311/lib",
+        },
+        "base_executable": str(executable),
+        "base_prefix": str(runtime),
+    }
+    monkeypatch.setattr(
+        runtime_env.subprocess,
+        "run",
+        lambda *args, **kwargs: SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(metadata),
+        ),
+    )
+
+    assert resolve_python_shared_library_dir(
+        platform="linux",
+        executable=str(executable),
+    ) == str(libdir)
