@@ -50,10 +50,13 @@ def test_finds_relocated_setup_python_library_beside_real_executable(
     libdir = runtime / "lib"
     libdir.mkdir()
     (libdir / "libpython3.11.so.1.0").write_bytes(b"shared-library")
+    compiled_libdir = tmp_path / "compiled-prefix" / "lib"
+    compiled_libdir.mkdir(parents=True)
+    (compiled_libdir / "libpython3.11.so.1.0").write_bytes(b"stale-library")
 
     assert resolve_python_shared_library_dir(
         platform="linux",
-        config_vars=_linux_vars(tmp_path / "compiled-prefix" / "lib"),
+        config_vars=_linux_vars(compiled_libdir),
         executable=str(executable),
     ) == str(libdir)
 

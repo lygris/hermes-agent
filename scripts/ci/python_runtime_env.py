@@ -41,13 +41,13 @@ def resolve_python_shared_library_dir(
         return None
 
     candidates: list[Path] = []
-    libdir_value = values.get("LIBDIR")
-    if isinstance(libdir_value, str) and libdir_value:
-        candidates.append(Path(libdir_value))
     try:
         candidates.append(Path(executable).resolve(strict=True).parent.parent / "lib")
     except (OSError, RuntimeError):
         pass
+    libdir_value = values.get("LIBDIR")
+    if isinstance(libdir_value, str) and libdir_value:
+        candidates.append(Path(libdir_value))
 
     seen: set[Path] = set()
     for candidate in candidates:
