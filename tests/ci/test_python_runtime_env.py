@@ -23,6 +23,7 @@ def test_returns_verified_setup_python_library_directory(tmp_path: Path) -> None
     assert resolve_python_shared_library_dir(
         platform="linux",
         config_vars=_linux_vars(libdir),
+        executable=str(tmp_path / "missing-python"),
     ) == str(libdir)
 
 
