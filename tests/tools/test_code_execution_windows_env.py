@@ -639,6 +639,20 @@ class TestChildStdioIsUtf8:
         assert captured["base_executable"] == metadata["base_executable"]
         assert captured["base_prefix"] == metadata["base_prefix"]
 
+    @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux loader runtime")
+    def test_selected_runtime_probe_uses_packaged_resolver(self, tmp_path, monkeypatch):
+        """The real metadata probe and packaged resolver agree on a child Python."""
+        import tools.code_execution_tool as cet
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        selected = tmp_path / "python"
+        selected.symlink_to(sys.executable)
+
+        runtime_dir = cet._resolve_verified_python_runtime_dir(str(selected))
+
+        assert runtime_dir is not None
+        assert os.path.isdir(runtime_dir)
+
 
     def test_live_child_can_print_non_ascii(self):
         """Live regression: spawn a Python child with the same env

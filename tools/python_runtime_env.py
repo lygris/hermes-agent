@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import sys
 import sysconfig
 from collections.abc import Mapping
@@ -30,6 +29,7 @@ def resolve_python_shared_library_dir(
         if isinstance(name_value, str)
         and name_value
         and Path(name_value).name == name_value
+        and ".so" in name_value
     ]
     if not safe_names:
         return None
@@ -67,7 +67,7 @@ def resolve_python_shared_library_dir(
             continue
         # ``LD_LIBRARY_PATH`` uses ':' as its POSIX path separator. Reject a
         # directory containing it rather than widening the loader search scope.
-        if os.pathsep in str(libdir):
+        if ":" in str(libdir):
             continue
         seen.add(libdir)
 

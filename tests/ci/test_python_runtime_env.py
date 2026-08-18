@@ -142,6 +142,21 @@ def test_rejects_library_directory_containing_loader_path_separator(
     )
 
 
+def test_rejects_static_library_archive(tmp_path: Path) -> None:
+    libdir = tmp_path / "python" / "lib"
+    libdir.mkdir(parents=True)
+    (libdir / "libpython3.11.a").write_bytes(b"static-library")
+
+    assert (
+        resolve_python_shared_library_dir(
+            platform="linux",
+            config_vars=_linux_vars(libdir, library="libpython3.11.a"),
+            executable=str(tmp_path / "missing-python"),
+        )
+        is None
+    )
+
+
 def test_does_not_set_linux_loader_environment_on_other_platforms(
     tmp_path: Path,
 ) -> None:
