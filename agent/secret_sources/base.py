@@ -313,6 +313,20 @@ def run_secret_cli(
         env.update(extra_env)
     env.setdefault("NO_COLOR", "1")
 
+    # setup-python's relocated interpreter may need its verified sibling
+    # libpython directory even under this minimal environment. Re-derive it
+    # from the selected interpreter; never forward the caller's loader path.
+    try:
+        from tools.python_runtime_env import resolve_python_shared_library_dir
+
+        runtime_dir = resolve_python_shared_library_dir()
+        if runtime_dir is not None:
+            env["LD_LIBRARY_PATH"] = runtime_dir
+    except Exception:
+        # Secret helper startup remains fail-closed if the resolver is absent
+        # or cannot run; the helper reports its own process failure.
+        pass
+
     try:
         proc = subprocess.run(  # noqa: S603 — argv list, no shell
             list(argv),

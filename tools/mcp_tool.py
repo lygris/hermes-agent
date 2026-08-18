@@ -473,6 +473,18 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
             env[key] = value
     if user_env:
         env.update(user_env)
+
+    # A relocated setup-python interpreter needs its verified sibling
+    # libpython directory after this subprocess environment is scrubbed.
+    # Never forward the caller-controlled loader path.
+    try:
+        from tools.python_runtime_env import resolve_python_shared_library_dir
+
+        runtime_dir = resolve_python_shared_library_dir()
+        if runtime_dir is not None:
+            env["LD_LIBRARY_PATH"] = runtime_dir
+    except Exception:
+        logger.debug("Could not derive MCP child Python runtime library", exc_info=True)
     return env
 
 

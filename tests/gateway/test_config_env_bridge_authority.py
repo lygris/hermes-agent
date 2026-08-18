@@ -61,6 +61,14 @@ def _run_gateway_import(hermes_home: Path, initial_env: dict[str, str]) -> dict[
     for k in ("PATH", "PYTHONPATH", "VIRTUAL_ENV", "HOME"):
         if k in os.environ and k not in env:
             env[k] = os.environ[k]
+    try:
+        from tools.python_runtime_env import resolve_python_shared_library_dir
+
+        runtime_dir = resolve_python_shared_library_dir()
+        if runtime_dir is not None:
+            env["LD_LIBRARY_PATH"] = runtime_dir
+    except Exception:
+        pass
 
     result = subprocess.run(
         [sys.executable, "-c", script],
