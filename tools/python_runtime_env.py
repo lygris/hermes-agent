@@ -9,6 +9,40 @@ from pathlib import Path
 from typing import Any
 
 
+def is_python_executable(executable: str) -> bool:
+    """Return whether *executable* names a conventional Python launcher."""
+    name = Path(str(executable)).name.lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    return name in {"python", "python3"} or name.startswith("python3.")
+
+
+def prepend_verified_python_library_path(
+    env: Mapping[str, str],
+    *,
+    executable: str,
+    platform: str = sys.platform,
+) -> dict[str, str]:
+    """Prepend a verified loader directory for the actual Python child.
+
+    Non-Python children are left untouched. An explicitly configured loader
+    path is preserved after the verified directory rather than overwritten.
+    """
+    result = dict(env)
+    if not is_python_executable(executable):
+        return result
+    runtime_dir = resolve_python_shared_library_dir(
+        platform=platform,
+        executable=executable,
+    )
+    if runtime_dir is not None:
+        existing = result.get("LD_LIBRARY_PATH")
+        result["LD_LIBRARY_PATH"] = (
+            f"{runtime_dir}:{existing}" if existing else runtime_dir
+        )
+    return result
+
+
 def resolve_python_shared_library_dir(
     *,
     platform: str = sys.platform,

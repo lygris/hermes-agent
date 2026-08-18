@@ -4,7 +4,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from scripts.ci.python_runtime_env import resolve_python_shared_library_dir
+from tools.python_runtime_env import (
+    prepend_verified_python_library_path,
+    resolve_python_shared_library_dir,
+)
 
 
 def _linux_vars(libdir: Path, library: str = "libpython3.11.so.1.0") -> dict[str, str]:
@@ -171,3 +174,24 @@ def test_does_not_set_linux_loader_environment_on_other_platforms(
         )
         is None
     )
+
+
+def test_child_loader_path_is_bound_to_python_and_preserves_explicit_path(
+    monkeypatch,
+) -> None:
+    import tools.python_runtime_env as runtime_env
+
+    monkeypatch.setattr(
+        runtime_env,
+        "resolve_python_shared_library_dir",
+        lambda **kwargs: "/verified/python/lib",
+    )
+
+    assert prepend_verified_python_library_path(
+        {"LD_LIBRARY_PATH": "/explicit/lib"},
+        executable="/opt/bin/python3.11",
+    )["LD_LIBRARY_PATH"] == "/verified/python/lib:/explicit/lib"
+    assert prepend_verified_python_library_path(
+        {"LD_LIBRARY_PATH": "/explicit/lib"},
+        executable="/opt/bin/node",
+    )["LD_LIBRARY_PATH"] == "/explicit/lib"

@@ -473,19 +473,18 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
             env[key] = value
     if user_env:
         env.update(user_env)
+    return env
 
-    # A relocated setup-python interpreter needs its verified sibling
-    # libpython directory after this subprocess environment is scrubbed.
-    # Never forward the caller-controlled loader path.
+
+def _add_verified_python_runtime_path(env: dict, command: str) -> dict:
+    """Add loader support only for the actual Python MCP child command."""
     try:
-        from tools.python_runtime_env import resolve_python_shared_library_dir
+        from tools.python_runtime_env import prepend_verified_python_library_path
 
-        runtime_dir = resolve_python_shared_library_dir()
-        if runtime_dir is not None:
-            env["LD_LIBRARY_PATH"] = runtime_dir
+        return prepend_verified_python_library_path(env, executable=command)
     except Exception:
         logger.debug("Could not derive MCP child Python runtime library", exc_info=True)
-    return env
+        return env
 
 
 def _sanitize_error(text: str) -> str:
@@ -2429,6 +2428,7 @@ class MCPServerTask:
 
         safe_env = _build_safe_env(user_env)
         command, safe_env = _resolve_stdio_command(command, safe_env)
+        safe_env = _add_verified_python_runtime_path(safe_env, command)
 
         # Check package against OSV malware database before spawning.
         # Run off the event loop (the urllib HTTPS call is blocking) and bound
