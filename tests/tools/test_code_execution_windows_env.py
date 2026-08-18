@@ -21,9 +21,11 @@ bytes.  The child then fails to import with a SyntaxError:
 """
 
 import os
+import json
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -573,6 +575,83 @@ class TestChildStdioIsUtf8:
             "scripts that print non-ASCII will crash with "
             "UnicodeEncodeError."
         )
+
+    def test_loader_path_is_rederived_after_env_scrub(self, monkeypatch):
+        """Only the resolver-verified runtime directory may reach the child."""
+        import tools.code_execution_tool as cet
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        monkeypatch.setattr(
+            cet,
+            "_resolve_verified_python_runtime_dir",
+            lambda python_path: "/verified/python/lib" if python_path == "/selected/python" else None,
+        )
+        scrubbed = cet._scrub_child_env(
+            os.environ,
+            is_passthrough=_no_passthrough,
+            is_windows=False,
+            runtime_python="/selected/python",
+        )
+        assert scrubbed["LD_LIBRARY_PATH"] == "/verified/python/lib"
+
+        unverified = cet._scrub_child_env(
+            os.environ,
+            is_passthrough=_no_passthrough,
+            is_windows=False,
+            runtime_python="/unverified/python",
+        )
+        assert "LD_LIBRARY_PATH" not in unverified
+
+    def test_selected_runtime_metadata_is_bound_to_resolver(self, monkeypatch):
+        """Different project interpreters must supply their own sysconfig data."""
+        import tools.python_runtime_env as runtime_env
+        import tools.code_execution_tool as cet
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        selected = "/project/.venv/bin/python"
+        metadata = {
+            "config_vars": {
+                "INSTSONAME": "libpython3.12.so.1.0",
+                "LDLIBRARY": "libpython3.12.so",
+                "LIBDIR": "/project/.venv/lib",
+            },
+            "base_executable": "/opt/python3.12/bin/python3.12",
+            "base_prefix": "/opt/python3.12",
+        }
+        monkeypatch.setattr(
+            cet.subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(metadata),
+            ),
+        )
+        captured = {}
+
+        def fake_resolver(**kwargs):
+            captured.update(kwargs)
+            return "/project/.venv/lib"
+
+        monkeypatch.setattr(runtime_env, "resolve_python_shared_library_dir", fake_resolver)
+        assert cet._resolve_verified_python_runtime_dir(selected) == "/project/.venv/lib"
+        assert captured["executable"] == selected
+        assert captured["config_vars"] == metadata["config_vars"]
+        assert captured["base_executable"] == metadata["base_executable"]
+        assert captured["base_prefix"] == metadata["base_prefix"]
+
+    @pytest.mark.skipif(sys.platform != "linux", reason="requires Linux loader runtime")
+    def test_selected_runtime_probe_uses_packaged_resolver(self, tmp_path, monkeypatch):
+        """The real metadata probe and packaged resolver agree on a child Python."""
+        import tools.code_execution_tool as cet
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        selected = tmp_path / "python"
+        selected.symlink_to(sys.executable)
+
+        runtime_dir = cet._resolve_verified_python_runtime_dir(str(selected))
+
+        assert runtime_dir is not None
+        assert os.path.isdir(runtime_dir)
 
 
     def test_live_child_can_print_non_ascii(self):

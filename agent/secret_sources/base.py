@@ -313,6 +313,22 @@ def run_secret_cli(
         env.update(extra_env)
     env.setdefault("NO_COLOR", "1")
 
+    # A Python-backed helper may need its verified sibling libpython directory
+    # under this minimal environment. Bind the lookup to the actual argv[0]
+    # and preserve any explicit extra loader path; arbitrary helper binaries
+    # must not inherit a path derived from Hermes' parent Python.
+    try:
+        from tools.python_runtime_env import prepend_verified_python_library_path
+
+        env = prepend_verified_python_library_path(
+            env,
+            executable=str(argv[0]),
+        )
+    except Exception:
+        # Secret helper startup remains fail-closed if the resolver is absent
+        # or cannot run; the helper reports its own process failure.
+        pass
+
     try:
         proc = subprocess.run(  # noqa: S603 — argv list, no shell
             list(argv),

@@ -476,6 +476,17 @@ def _build_safe_env(user_env: Optional[dict]) -> dict:
     return env
 
 
+def _add_verified_python_runtime_path(env: dict, command: str) -> dict:
+    """Add loader support only for the actual Python MCP child command."""
+    try:
+        from tools.python_runtime_env import prepend_verified_python_library_path
+
+        return prepend_verified_python_library_path(env, executable=command)
+    except Exception:
+        logger.debug("Could not derive MCP child Python runtime library", exc_info=True)
+        return env
+
+
 def _sanitize_error(text: str) -> str:
     """Strip credential-like patterns from error text before returning to LLM.
 
@@ -2417,6 +2428,7 @@ class MCPServerTask:
 
         safe_env = _build_safe_env(user_env)
         command, safe_env = _resolve_stdio_command(command, safe_env)
+        safe_env = _add_verified_python_runtime_path(safe_env, command)
 
         # Check package against OSV malware database before spawning.
         # Run off the event loop (the urllib HTTPS call is blocking) and bound

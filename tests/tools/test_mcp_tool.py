@@ -1147,6 +1147,22 @@ class TestBuildSafeEnv:
         assert "GITHUB_TOKEN" not in result
         assert "OPENAI_API_KEY" not in result
 
+    def test_python_runtime_path_is_added_only_after_command_resolution(self, monkeypatch):
+        from tools import mcp_tool
+
+        monkeypatch.setattr(
+            "tools.python_runtime_env.resolve_python_shared_library_dir",
+            lambda **kwargs: "/verified/python/lib",
+        )
+        assert mcp_tool._add_verified_python_runtime_path(
+            {"LD_LIBRARY_PATH": "/explicit/lib"},
+            "/opt/bin/python3.11",
+        )["LD_LIBRARY_PATH"] == "/verified/python/lib:/explicit/lib"
+        assert mcp_tool._add_verified_python_runtime_path(
+            {"LD_LIBRARY_PATH": "/explicit/lib"},
+            "/opt/bin/node",
+        )["LD_LIBRARY_PATH"] == "/explicit/lib"
+
 
 # ---------------------------------------------------------------------------
 # _sanitize_error

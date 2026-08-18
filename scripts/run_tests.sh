@@ -98,6 +98,20 @@ else
   exit 1
 fi
 
+# Linux setup-python builds link against libpython in their configured
+# installation directory and rely on LD_LIBRARY_PATH supplied by the action.
+# The hermetic env below intentionally drops caller-controlled variables, so
+# derive only the selected interpreter's verified libpython directory before
+# clearing the environment.  Do not forward the incoming LD_LIBRARY_PATH.
+PYTHON_RUNTIME_ENV=()
+if ! PYTHON_SHARED_LIBDIR="$("$PYTHON" "$SCRIPT_DIR/ci/python_runtime_env.py")"; then
+  echo "error: could not derive the selected Python runtime environment" >&2
+  exit 1
+fi
+if [ -n "$PYTHON_SHARED_LIBDIR" ]; then
+  PYTHON_RUNTIME_ENV+=("LD_LIBRARY_PATH=$PYTHON_SHARED_LIBDIR")
+fi
+
 
 # ── Live-gateway plugin (computed before we drop env) ───────────────────────
 EXTRA_PYTHONPATH=""
@@ -149,6 +163,7 @@ exec env -i \
   LC_ALL=C.UTF-8 \
   PYTHONHASHSEED=0 \
   PYTHONUTF8=1 \
+  "${PYTHON_RUNTIME_ENV[@]}" \
   ${HERMES_TEST_IMAGE:+HERMES_TEST_IMAGE="$HERMES_TEST_IMAGE"} \
   ${HERMES_RUN_SLOW_PET_TESTS:+HERMES_RUN_SLOW_PET_TESTS="$HERMES_RUN_SLOW_PET_TESTS"} \
   ${HERMES_E2E_BROWSER:+HERMES_E2E_BROWSER="$HERMES_E2E_BROWSER"} \

@@ -205,7 +205,12 @@ _WINDOWS_ESSENTIAL_ENV_VARS = frozenset({
 })
 
 
-def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
+def _scrub_child_env(
+    source_env,
+    is_passthrough=None,
+    is_windows=None,
+    runtime_python=None,
+):
     """Produce the scrubbed child-process env for execute_code.
 
     Rules (order matters):
@@ -218,6 +223,11 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
       5. On Windows, a small OS-essential allowlist passes by exact name
          — without these the child can't even create a socket or spawn a
          subprocess.
+      6. On POSIX, when the live process environment is scrubbed, restore only
+         the selected interpreter's resolver-verified loader directory. This
+         keeps relocated setup-python interpreters runnable without forwarding
+         caller-controlled loader paths. If the selected interpreter cannot be
+         verified, no loader path is added.
 
     Extracted into a helper so tests can exercise the logic without
     spawning a subprocess.
@@ -296,7 +306,88 @@ def _scrub_child_env(source_env, is_passthrough=None, is_windows=None):
             scrubbed = scrub_kanban_env(scrubbed)
     except Exception:
         pass
+
+    # A relocated setup-python interpreter can require its sibling libpython
+    # directory even after the normal environment scrub.  Only apply this to
+    # the live process environment: synthetic mappings used by callers/tests
+    # retain the historical scrub semantics, and the value itself is derived
+    # from the selected interpreter by the fail-closed resolver below.
+    if source_env is os.environ and not is_windows:
+        runtime_python = runtime_python or sys.executable
+        runtime_dir = _resolve_verified_python_runtime_dir(runtime_python)
+        if runtime_dir is not None:
+            scrubbed["LD_LIBRARY_PATH"] = runtime_dir
     return scrubbed
+
+
+def _read_selected_python_runtime_metadata(python_path: str) -> Optional[dict[str, Any]]:
+    """Read the selected interpreter's loader metadata without importing it."""
+    if python_path == sys.executable:
+        return None
+    probe = (
+        "import json, sys, sysconfig; "
+        "print(json.dumps({'config_vars': {k: sysconfig.get_config_var(k) "
+        "for k in ('INSTSONAME', 'LDLIBRARY', 'LIBDIR')}, "
+        "'base_executable': getattr(sys, '_base_executable', None), "
+        "'base_prefix': getattr(sys, 'base_prefix', None)}))"
+    )
+    try:
+        from agent.delegation_context import delegated_child_subprocess_env
+
+        result = subprocess.run(
+            [python_path, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env=delegated_child_subprocess_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        )
+        if result.returncode != 0:
+            return None
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            return None
+        config_vars = payload.get("config_vars")
+        if not isinstance(config_vars, dict):
+            return None
+        return {
+            "config_vars": config_vars,
+            "base_executable": payload.get("base_executable"),
+            "base_prefix": payload.get("base_prefix"),
+        }
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        logger.debug("Could not read selected Python runtime metadata", exc_info=True)
+        return None
+
+
+def _resolve_verified_python_runtime_dir(python_path: str) -> Optional[str]:
+    """Resolve only the selected Python's verified shared-library directory.
+
+    ``_scrub_child_env`` intentionally drops caller-controlled loader paths.
+    A relocated setup-python interpreter still needs its own ``libpython``
+    directory, so restore the value only after the scrub and only from the
+    fail-closed resolver used by the hermetic test runner.
+    """
+    if _IS_WINDOWS:
+        return None
+    try:
+        from tools.python_runtime_env import resolve_python_shared_library_dir
+
+        metadata = _read_selected_python_runtime_metadata(python_path)
+        if python_path != sys.executable and metadata is None:
+            return None
+        metadata = metadata or {}
+        return resolve_python_shared_library_dir(
+            platform=sys.platform,
+            executable=python_path,
+            config_vars=metadata.get("config_vars"),
+            base_executable=metadata.get("base_executable"),
+            base_prefix=metadata.get("base_prefix"),
+        )
+    except Exception:
+        logger.debug("Could not resolve the selected Python runtime library", exc_info=True)
+        return None
 
 
 def check_sandbox_requirements() -> bool:
@@ -1438,7 +1529,9 @@ def execute_code(
         # OS-essential allowlist (SYSTEMROOT, WINDIR, COMSPEC, ...) is also
         # passed through — without those, the child can't create a socket
         # or spawn a subprocess.  See ``_scrub_child_env`` for the rules.
-        child_env = _scrub_child_env(os.environ)
+        _mode = _get_execution_mode()
+        _child_python = _resolve_child_python(_mode)
+        child_env = _scrub_child_env(os.environ, runtime_python=_child_python)
         child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
         child_env["HERMES_RPC_TOKEN"] = rpc_token
         child_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -1488,8 +1581,6 @@ def execute_code(
         #   - project: user's venv python + session's working directory, so
         #              project deps like pandas and user files resolve.
         # Env scrubbing and tool whitelist apply identically in both modes.
-        _mode = _get_execution_mode()
-        _child_python = _resolve_child_python(_mode)
         _child_cwd = _resolve_child_cwd(_mode, tmpdir, task_id=task_id or "")
         _script_path = os.path.join(tmpdir, "script.py")
 
