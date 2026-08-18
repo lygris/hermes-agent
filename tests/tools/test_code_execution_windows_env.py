@@ -21,9 +21,11 @@ bytes.  The child then fails to import with a SyntaxError:
 """
 
 import os
+import json
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -599,6 +601,43 @@ class TestChildStdioIsUtf8:
             runtime_python="/unverified/python",
         )
         assert "LD_LIBRARY_PATH" not in unverified
+
+    def test_selected_runtime_metadata_is_bound_to_resolver(self, monkeypatch):
+        """Different project interpreters must supply their own sysconfig data."""
+        import scripts.ci.python_runtime_env as runtime_env
+        import tools.code_execution_tool as cet
+
+        monkeypatch.setattr(cet, "_IS_WINDOWS", False)
+        selected = "/project/.venv/bin/python"
+        metadata = {
+            "config_vars": {
+                "INSTSONAME": "libpython3.12.so.1.0",
+                "LDLIBRARY": "libpython3.12.so",
+                "LIBDIR": "/project/.venv/lib",
+            },
+            "base_executable": "/opt/python3.12/bin/python3.12",
+            "base_prefix": "/opt/python3.12",
+        }
+        monkeypatch.setattr(
+            cet.subprocess,
+            "run",
+            lambda *args, **kwargs: SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps(metadata),
+            ),
+        )
+        captured = {}
+
+        def fake_resolver(**kwargs):
+            captured.update(kwargs)
+            return "/project/.venv/lib"
+
+        monkeypatch.setattr(runtime_env, "resolve_python_shared_library_dir", fake_resolver)
+        assert cet._resolve_verified_python_runtime_dir(selected) == "/project/.venv/lib"
+        assert captured["executable"] == selected
+        assert captured["config_vars"] == metadata["config_vars"]
+        assert captured["base_executable"] == metadata["base_executable"]
+        assert captured["base_prefix"] == metadata["base_prefix"]
 
 
     def test_live_child_can_print_non_ascii(self):

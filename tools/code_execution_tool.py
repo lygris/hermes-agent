@@ -320,6 +320,47 @@ def _scrub_child_env(
     return scrubbed
 
 
+def _read_selected_python_runtime_metadata(python_path: str) -> Optional[dict[str, Any]]:
+    """Read the selected interpreter's loader metadata without importing it."""
+    if python_path == sys.executable:
+        return None
+    probe = (
+        "import json, sys, sysconfig; "
+        "print(json.dumps({'config_vars': {k: sysconfig.get_config_var(k) "
+        "for k in ('INSTSONAME', 'LDLIBRARY', 'LIBDIR')}, "
+        "'base_executable': getattr(sys, '_base_executable', None), "
+        "'base_prefix': getattr(sys, 'base_prefix', None)}))"
+    )
+    try:
+        from agent.delegation_context import delegated_child_subprocess_env
+
+        result = subprocess.run(
+            [python_path, "-c", probe],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            stdin=subprocess.DEVNULL,
+            env=delegated_child_subprocess_env(),
+            creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        )
+        if result.returncode != 0:
+            return None
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            return None
+        config_vars = payload.get("config_vars")
+        if not isinstance(config_vars, dict):
+            return None
+        return {
+            "config_vars": config_vars,
+            "base_executable": payload.get("base_executable"),
+            "base_prefix": payload.get("base_prefix"),
+        }
+    except (OSError, subprocess.SubprocessError, TypeError, ValueError):
+        logger.debug("Could not read selected Python runtime metadata", exc_info=True)
+        return None
+
+
 def _resolve_verified_python_runtime_dir(python_path: str) -> Optional[str]:
     """Resolve only the selected Python's verified shared-library directory.
 
@@ -333,9 +374,16 @@ def _resolve_verified_python_runtime_dir(python_path: str) -> Optional[str]:
     try:
         from scripts.ci.python_runtime_env import resolve_python_shared_library_dir
 
+        metadata = _read_selected_python_runtime_metadata(python_path)
+        if python_path != sys.executable and metadata is None:
+            return None
+        metadata = metadata or {}
         return resolve_python_shared_library_dir(
             platform=sys.platform,
             executable=python_path,
+            config_vars=metadata.get("config_vars"),
+            base_executable=metadata.get("base_executable"),
+            base_prefix=metadata.get("base_prefix"),
         )
     except Exception:
         logger.debug("Could not resolve the selected Python runtime library", exc_info=True)
