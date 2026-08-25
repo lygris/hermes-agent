@@ -111,6 +111,39 @@ class TestDetectLocalServerTypeCache:
         assert first == second == "ollama"
         assert client.get.call_count == calls_after_first  # no new HTTP traffic
 
+    def test_llamacpp_ollama_compat_is_not_misclassified(self):
+        """llama.cpp's Ollama-compatible routes must not make it Ollama."""
+        from agent.model_metadata import detect_local_server_type
+
+        miss = MagicMock(status_code=404, text="")
+        props = MagicMock(
+            status_code=200,
+            text='{"default_generation_settings":{"n_ctx":16384}}',
+        )
+        tags = MagicMock(status_code=200)
+        tags.json.return_value = {"models": []}
+
+        client = MagicMock()
+        client.__enter__ = lambda s: client
+        client.__exit__ = MagicMock(return_value=False)
+
+        def _get(url, *a, **k):
+            if url.endswith("/props"):
+                return props
+            if url.endswith("/api/tags"):
+                return tags
+            return miss
+
+        client.get.side_effect = _get
+        with patch("httpx.Client", return_value=client):
+            result = detect_local_server_type("http://127.0.0.1:8009/v1")
+
+        assert result == "llamacpp"
+        assert not any(
+            call.args[0].endswith("/api/tags")
+            for call in client.get.call_args_list
+        )
+
     def test_ttl_expiry_allows_server_swap_redetection(self):
         """Stopping Ollama and starting LM Studio on the same port must be
         re-detected once the TTL lapses — the cache is bounded, not
@@ -277,5 +310,4 @@ class TestContextCacheKeyNormalization:
         cache = model_metadata._load_context_cache()
         assert "m1@http://host/v1" not in cache
         assert "m1@http://host/v1/" not in cache
-
 
