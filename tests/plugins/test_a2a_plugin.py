@@ -2076,6 +2076,9 @@ class TestMultiAgentRouting:
     def test_path_routed_agent_card_uses_prefix_and_canonical_path(self, monkeypatch):
         from plugins.platforms.a2a.adapter import A2AAdapter
         from gateway.config import PlatformConfig
+        monkeypatch.setattr(
+            "tools.registry.registry.get_registered_toolset_names", lambda: []
+        )
 
         adapter = A2AAdapter(PlatformConfig(enabled=True, extra={
             "agents": {

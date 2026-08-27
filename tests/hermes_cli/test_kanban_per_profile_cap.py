@@ -25,6 +25,10 @@ def isolated_kanban_home_with_profiles(monkeypatch):
         if mod.startswith("hermes_cli") or mod.startswith("hermes_state") or mod == "hermes_constants":
             del sys.modules[mod]
     from hermes_cli import kanban_db
+    # These tests exercise explicit profile/pool caps. Isolate them from the
+    # host-wide memory-pressure guard so an unrelated CI container's current
+    # pressure cannot reduce the requested dispatch budget to one worker.
+    monkeypatch.setattr(kanban_db, "_memory_pressure_level", lambda sample=None: "unknown")
     yield kanban_db
 
 
@@ -330,5 +334,4 @@ def test_unknown_profile_in_cap_config_does_not_block_known_profiles(isolated_ka
     assert [who for _, who, _ in res.spawned] == ["alpha"]
     assert res.skipped_nonspawnable
     assert any("unknown profile 'ghost'" in w for w in res.cap_config_warnings)
-
 

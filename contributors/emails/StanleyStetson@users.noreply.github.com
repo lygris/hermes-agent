@@ -1,2 +1,1 @@
-StanleyStetson
-# Upstream v0.20 contributor mapping for clean tag integration.
+StanleyStetson <StanleyStetson@users.noreply.github.com>
