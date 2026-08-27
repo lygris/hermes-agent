@@ -29,10 +29,10 @@ _OSV_LOCKFILES_BLOCK = """
 def _write_workflow(root: Path, name: str, content: str) -> None:
     path = root / ".github" / "workflows" / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    if name in {"ci.yml", "osv-scanner.yml"} and "lockfiles=(" not in content:
+    if name in {"ci.yaml", "osv-scanner.yml"} and "lockfiles=(" not in content:
         content = content.rstrip() + "\n" + _OSV_LOCKFILES_BLOCK
     path.write_text(content, encoding="utf-8")
-    if name == "ci.yml":
+    if name == "ci.yaml":
         osv = path.parent / "osv-scanner.yml"
         if not osv.exists():
             osv.write_text(
@@ -56,7 +56,7 @@ jobs:
 def test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path: Path) -> None:
     _write_workflow(
         tmp_path,
-        "ci.yml",
+        "ci.yaml",
         """
 name: CI
 on:
@@ -253,7 +253,7 @@ jobs:
 def test_private_mirror_topology_rejects_required_job_rename(tmp_path: Path) -> None:
     _write_workflow(
         tmp_path,
-        "ci.yml",
+        "ci.yaml",
         """
 name: CI
 on:
@@ -295,7 +295,7 @@ def test_private_mirror_topology_rejects_runner_selector_drift(
 ) -> None:
     _write_workflow(
         tmp_path,
-        "ci.yml",
+        "ci.yaml",
         f"""
 name: CI
 on:
@@ -321,7 +321,7 @@ jobs:
 def test_private_mirror_topology_rejects_runner_matrix_strategy(tmp_path: Path) -> None:
     _write_workflow(
         tmp_path,
-        "ci.yml",
+        "ci.yaml",
         """
 name: CI
 on:
@@ -349,7 +349,7 @@ jobs:
 
 def test_private_mirror_topology_rejects_missing_gitnexus_osv_lockfile(tmp_path: Path) -> None:
     test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
-    for workflow in ("ci.yml", "osv-scanner.yml"):
+    for workflow in ("ci.yaml", "osv-scanner.yml"):
         path = tmp_path / ".github" / "workflows" / workflow
         path.write_text(
             path.read_text(encoding="utf-8").replace(
@@ -366,7 +366,7 @@ def test_private_mirror_topology_rejects_missing_gitnexus_osv_lockfile(tmp_path:
 
 def test_private_mirror_topology_rejects_broadened_osv_lockfile_glob(tmp_path: Path) -> None:
     test_private_mirror_topology_accepts_one_required_self_hosted_job(tmp_path)
-    path = tmp_path / ".github" / "workflows" / "ci.yml"
+    path = tmp_path / ".github" / "workflows" / "ci.yaml"
     path.write_text(
         path.read_text(encoding="utf-8").replace(
             "        docker/gitnexus/package-lock.json\n",

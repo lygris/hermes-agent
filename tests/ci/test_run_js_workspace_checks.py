@@ -18,7 +18,7 @@ def _names(commands: list[tuple[str, ...]]) -> list[str]:
 
 
 def test_ci_only_pr_changes_do_not_run_every_js_workspace() -> None:
-    assert _mod.select_commands([".github/workflows/ci.yml"], event_name="pull_request") == []
+    assert _mod.select_commands([".github/workflows/ci.yaml"], event_name="pull_request") == []
 
 
 def test_desktop_pr_changes_run_focused_desktop_checks_without_packaging_all() -> None:

@@ -105,7 +105,8 @@ _PY_RELEVANT_SITE = (
     "website/scripts/",
 )
 
-# CI-sensitive files: eslint config, workflow files, composite actions.
+# CI-sensitive files: eslint config, workflow files, composite actions, and the
+# classifier/gate scripts that decide which validation and review controls run.
 # Changes here can influence what code the autofix job executes and pushes to
 # main, so they require explicit maintainer review (ci-reviewed label).
 #
@@ -117,7 +118,7 @@ _CI_REVIEW_FILES = {
     ".github/actionlint.yaml",
     ".prettierrc",
 }
-_CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/")
+_CI_REVIEW_PATHS = (".github/workflows/", ".github/actions/", "scripts/ci/")
 
 # Supply-chain scan: files that can execute code at install/import time.
 _SCAN_EXTS = (".py", ".pth")

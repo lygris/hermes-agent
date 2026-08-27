@@ -47,7 +47,7 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--repository", required=True)
     parser.add_argument("--pull-request", required=True, type=int)
     parser.add_argument("--head-sha", required=True)
-    parser.add_argument("--workflow", default="ci.yml")
+    parser.add_argument("--workflow", default="ci.yaml")
     parser.add_argument("--wait-seconds", type=int, default=2100)
     parser.add_argument("--poll-interval", type=int, default=15)
     return parser.parse_args()

@@ -13,7 +13,7 @@ import argparse
 import sys
 from pathlib import Path
 
-EXPECTED_PR_WORKFLOW = "ci.yml"
+EXPECTED_PR_WORKFLOW = "ci.yaml"
 EXPECTED_JOB_ID = "all-checks-pass"
 EXPECTED_JOB_NAME = "All required checks pass"
 EXPECTED_RUNNER = ["self-hosted", "Linux", "X64", "nesseth-org", "docker-build"]
@@ -27,7 +27,7 @@ EXPECTED_OSV_LOCKFILES = [
     "scripts/whatsapp-bridge/package-lock.json",
     "docker/gitnexus/package-lock.json",
 ]
-OSV_LOCKFILE_WORKFLOWS = ("ci.yml", "osv-scanner.yml")
+OSV_LOCKFILE_WORKFLOWS = ("ci.yaml", "osv-scanner.yml")
 
 
 def _strip_comment(value: str) -> str:

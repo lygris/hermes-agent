@@ -179,7 +179,7 @@ def collect_runtime_inventory() -> UpdatePlan:
                     plan.install_method = provenance.manager
         except Exception as exc:
             logger.debug("Image provenance probe failed: %s", exc)
-        plan.update_mechanism = recommended_update_command_for_method(method)
+        plan.update_mechanism = recommended_update_command_for_method(plan.install_method)
     except Exception as exc:
         logger.debug("Install-method probe failed: %s", exc)
 

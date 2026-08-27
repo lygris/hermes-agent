@@ -383,7 +383,7 @@ CASES = {
         _lanes(python=True, scan=True, a2a=True),
     ),
     "workflow renamed out → ci_review and broad python fallback": (
-        ["renamed\tREADME.md\t.github/workflows/ci.yml"],
+        ["renamed\tREADME.md\t.github/workflows/ci.yaml"],
         _lanes(python=True, ci_review=True),
     ),
     # CI-sensitive files require explicit review label.
@@ -446,20 +446,24 @@ CASES = {
         [".github/actions/detect-changes/action.yml"],
         _lanes(python=True, ci_only=True, ci_review=True),
     ),
+    "CI control-plane script → focused CI + ci_review": (
+        ["scripts/ci/classify_changes.py"],
+        _lanes(python=True, scan=True, ci_only=True, ci_review=True),
+    ),
     "CI implementation and tests → focused CI": (
         [
-            "modified\t.github/workflows/ci.yml\t",
+            "modified\t.github/workflows/ci.yaml\t",
             "modified\tscripts/ci/classify_changes.py\t",
             "added\ttests/ci/test_new_contract.py\t",
         ],
         _lanes(python=True, scan=True, ci_only=True, ci_review=True),
     ),
     "mixed workflow and product source → broad Python": (
-        [".github/workflows/ci.yml", "run_agent.py"],
+        [".github/workflows/ci.yaml", "run_agent.py"],
         _lanes(python=True, scan=True, ci_review=True),
     ),
     "removed workflow → broad Python fallback": (
-        ["removed\t.github/workflows/ci.yml\t"],
+        ["removed\t.github/workflows/ci.yaml\t"],
         _lanes(python=True, ci_review=True),
     ),
     "empty diff → all": ([], DEFAULT),
@@ -482,7 +486,7 @@ def _yaml(rel: str) -> dict:
 
 def test_every_lane_reaches_the_composite_action():
     """The action is the one surface every consumer reads, so it must carry all
-    of them — ci.yml, nix.yml and docker.yml each re-export a different subset.
+    of them — ci.yaml, nix.yml and docker.yml each re-export a different subset.
     """
     lanes = set(classify(["run_agent.py"]))
     action_outputs = set(_yaml(".github/actions/detect-changes/action.yml")["outputs"])
@@ -495,10 +499,10 @@ def test_ci_jobs_only_gate_on_detect_outputs_that_detect_actually_declares():
     The lane then reports "skipping" on every PR, forever, and nothing goes red
     — there is no error for referencing an output a job never declared. That is
     exactly how the ``rust`` lane shipped dead: the classifier emitted it and
-    the composite action re-exported it, but ci.yml's ``detect`` job did not,
+    the composite action re-exported it, but ci.yaml's ``detect`` job did not,
     so ``needs.detect.outputs.rust`` was never anything but "".
     """
-    ci = _yaml(".github/workflows/ci.yml")
+    ci = _yaml(".github/workflows/ci.yaml")
     if "detect" in ci["jobs"]:
         declared = set(ci["jobs"]["detect"]["outputs"])
         pattern = r"needs\.detect\.outputs\.(\w+)"
@@ -532,20 +536,20 @@ def _iter_if_expressions(job: object):
 def test_ci_review_files_returns_only_sensitive_paths_sorted_and_unique():
     assert ci_review_files([
         "apps/desktop/src/app.tsx",
-        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
         "apps/desktop/eslint.config.mjs",
-        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
     ]) == [
-        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
         "apps/desktop/eslint.config.mjs",
     ]
 
 
 def test_ci_review_files_includes_sensitive_previous_filename():
     assert ci_review_files([
-        "renamed\tREADME.md\t.github/workflows/ci.yml",
+        "renamed\tREADME.md\t.github/workflows/ci.yaml",
         "renamed\tdocs/action.md\t.github/actions/detect-changes/action.yml",
     ]) == [
         ".github/actions/detect-changes/action.yml",
-        ".github/workflows/ci.yml",
+        ".github/workflows/ci.yaml",
     ]

@@ -76,6 +76,30 @@ class TestCollectInventory:
         assert plan.updatable_in_place is False
         assert "docker pull" in plan.update_mechanism
 
+    def test_image_provenance_overrides_bind_mounted_checkout_command(self, fleet, monkeypatch, tmp_path):
+        marker = tmp_path / "image-provenance.json"
+        marker.write_text(json.dumps({
+            "schema": 1,
+            "deployment_kind": "image",
+            "manager": "docker",
+            "image": "nousresearch/hermes-agent",
+            "version": "0.20.5",
+            "revision": "b" * 40,
+        }), encoding="utf-8")
+        monkeypatch.setattr("hermes_cli.image_provenance.IMAGE_PROVENANCE_PATH", marker)
+        commands: list[str] = []
+        monkeypatch.setattr(
+            "hermes_cli.config.recommended_update_command_for_method",
+            lambda method: commands.append(method) or f"update:{method}",
+        )
+
+        plan = ui.collect_runtime_inventory()
+
+        assert plan.install_method == "docker"
+        assert plan.updatable_in_place is False
+        assert plan.update_mechanism == "update:docker"
+        assert commands == ["docker"]
+
     def test_dead_pids_excluded(self, fleet, monkeypatch):
         monkeypatch.setattr("gateway.status._pid_exists", lambda pid: False)
         plan = ui.collect_runtime_inventory()

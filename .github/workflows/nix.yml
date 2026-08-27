@@ -4,7 +4,7 @@ name: Nix flake check
 # checks under nix/checks.nix — module evaluation, option parity, .env
 # assembly, service argv, and the rest.
 #
-# This workflow owns its triggers and ci.yml does not call it, for the reason
+# This workflow owns its triggers and ci.yaml does not call it, for the reason
 # docker.yml gives: a reusable-workflow call holds the caller run in progress
 # for the full build, and GitHub refuses `gh run rerun` on a run that is still
 # in progress. One slow advisory job in the CI lane blocks every rerun of the

@@ -99,7 +99,7 @@ class _GitHubHandler(BaseHTTPRequestHandler):
         if parsed.path == "/repos/Nesseth-Inc/hermes-agent/pulls/123":
             self._send(200, type(self).pr_payload)
             return
-        if parsed.path == "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs":
+        if parsed.path == "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs":
             page = int(parse_qs(parsed.query).get("page", ["1"])[0])
             if type(self).paginated_runs is not None:
                 payload, status = type(self).paginated_runs[page - 1]
@@ -195,7 +195,7 @@ class LabelRerunTests(unittest.TestCase):
                     "--head-sha",
                     "abc123",
                     "--workflow",
-                    "ci.yml",
+                    "ci.yaml",
                     "--wait-seconds",
                     str(wait_seconds),
                     "--poll-interval",
@@ -215,9 +215,9 @@ class LabelRerunTests(unittest.TestCase):
         self.assertIn("Rerun requested for failed jobs in CI run 987.", result.stdout)
         paths = [(r["method"], r["path"]) for r in _GitHubHandler.requests]
         self.assertIn(("GET", "/repos/Nesseth-Inc/hermes-agent/pulls/123"), paths)
-        self.assertIn(("GET", "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs"), paths)
+        self.assertIn(("GET", "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs"), paths)
         self.assertIn(("POST", "/repos/Nesseth-Inc/hermes-agent/actions/runs/987/rerun-failed-jobs"), paths)
-        run_lookup = next(r for r in _GitHubHandler.requests if r["path"].endswith("/workflows/ci.yml/runs"))
+        run_lookup = next(r for r in _GitHubHandler.requests if r["path"].endswith("/workflows/ci.yaml/runs"))
         self.assertEqual(run_lookup["query"].get("head_sha"), ["abc123"])
         self.assertEqual(run_lookup["query"].get("event"), ["pull_request"])
         for request in _GitHubHandler.requests:
@@ -310,7 +310,7 @@ class LabelRerunTests(unittest.TestCase):
         lookup_pages = [
             r["query"].get("page", ["1"])[0]
             for r in _GitHubHandler.requests
-            if r["path"].endswith("/workflows/ci.yml/runs")
+            if r["path"].endswith("/workflows/ci.yaml/runs")
         ]
         self.assertEqual(lookup_pages, ["1", "2"])
         self.assertTrue(any(r["method"] == "POST" for r in _GitHubHandler.requests))
@@ -372,7 +372,7 @@ class LabelRerunTests(unittest.TestCase):
 
     def test_scheme_relative_pagination_link_is_rejected(self) -> None:
         _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
-        _GitHubHandler.next_url_override = f"//127.0.0.1:{self.server.server_port}/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2"
+        _GitHubHandler.next_url_override = f"//127.0.0.1:{self.server.server_port}/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs?page=2"
 
         result = self._run()
 
@@ -384,7 +384,7 @@ class LabelRerunTests(unittest.TestCase):
         _GitHubHandler.paginated_runs = [({"workflow_runs": []}, 200), ({"workflow_runs": [_workflow_run()]}, 200)]
         _GitHubHandler.next_url_override = (
             f"http://token@127.0.0.1:{self.server.server_port}"
-            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2"
+            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs?page=2"
         )
 
         result = self._run()
@@ -412,14 +412,14 @@ class LabelRerunTests(unittest.TestCase):
 
     def test_http_downgrade_pagination_link_is_rejected(self) -> None:
         headers = Message()
-        headers["Link"] = '<http://api.github.com/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2>; rel="next"'
+        headers["Link"] = '<http://api.github.com/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs?page=2>; rel="next"'
 
         with self.assertRaisesRegex(label_rerun.RerunError, "outside the configured API origin"):
             label_rerun._next_link(headers, api_url="https://api.github.com")
 
     def test_lookalike_host_pagination_link_is_rejected(self) -> None:
         headers = Message()
-        headers["Link"] = '<https://api.github.com.evil.test/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs?page=2>; rel="next"'
+        headers["Link"] = '<https://api.github.com.evil.test/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs?page=2>; rel="next"'
 
         with self.assertRaisesRegex(label_rerun.RerunError, "outside the configured API origin"):
             label_rerun._next_link(headers, api_url="https://api.github.com")
@@ -431,7 +431,7 @@ class LabelRerunTests(unittest.TestCase):
         ]
         _GitHubHandler.next_url_override = (
             f"http://127.0.0.1:{self.server.server_port}"
-            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yml/runs"
+            "/repos/Nesseth-Inc/hermes-agent/actions/workflows/ci.yaml/runs"
             "?head_sha=abc123&event=pull_request&per_page=10&page=2"
         )
 
@@ -441,7 +441,7 @@ class LabelRerunTests(unittest.TestCase):
         lookup_pages = [
             r["query"].get("page", ["1"])[0]
             for r in _GitHubHandler.requests
-            if r["path"].endswith("/workflows/ci.yml/runs")
+            if r["path"].endswith("/workflows/ci.yaml/runs")
         ]
         self.assertEqual(lookup_pages, ["1", "2"])
         for request in _GitHubHandler.requests:
