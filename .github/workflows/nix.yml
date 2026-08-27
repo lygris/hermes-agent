@@ -11,7 +11,9 @@ name: Nix flake check
 # fast required jobs beside it. A separate run reruns and cancels on its own.
 
 on:
-  pull_request:
+  # The private mirror owns one pull-request lane in ci.yml. Keep the Nix
+  # validation as a post-merge main check so it cannot create a second PR
+  # workflow or bypass the single required-check contract.
   push:
     branches: [main]
 
