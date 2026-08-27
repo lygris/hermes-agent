@@ -258,6 +258,11 @@ sse_client = None
 # Streamable HTTP was introduced by 2025-03-26, so this remains valid for the
 # HTTP transport path even on older-but-supported SDK versions.
 LATEST_PROTOCOL_VERSION = "2025-03-26"
+# The standalone preflight uses the first Streamable HTTP initialize revision,
+# rather than the SDK's later per-request protocol constant.  Keep this value
+# immutable because ``_ensure_mcp_sdk`` updates ``LATEST_PROTOCOL_VERSION``
+# after lazy import.
+_MCP_PROBE_PROTOCOL_VERSION = LATEST_PROTOCOL_VERSION
 # The newest revision reachable through `ClientSession.initialize()`, which is
 # NOT the newest revision the SDK knows about: from 2026-07-28 onward the
 # handshake is replaced by a per-request envelope, so `initialize()` keeps
@@ -3541,7 +3546,7 @@ class MCPServerTask:
                         "Accept": "application/json, text/event-stream",
                     }
                     if not any(k.lower() == "mcp-protocol-version" for k in post_headers):
-                        post_headers["MCP-Protocol-Version"] = LATEST_PROTOCOL_VERSION
+                        post_headers["MCP-Protocol-Version"] = _MCP_PROBE_PROTOCOL_VERSION
                     post_resp = await client.post(
                         url,
                         headers=post_headers,
@@ -3550,7 +3555,7 @@ class MCPServerTask:
                             "id": "_probe",
                             "method": "initialize",
                             "params": {
-                                "protocolVersion": LATEST_PROTOCOL_VERSION,
+                                "protocolVersion": _MCP_PROBE_PROTOCOL_VERSION,
                                 "capabilities": {},
                                 "clientInfo": {
                                     "name": "hermes-probe",

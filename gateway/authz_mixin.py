@@ -128,6 +128,9 @@ class GatewayAuthorizationMixin:
         """Resolve the live adapter for an inbound ``SessionSource``."""
         if source is None:
             return None
+        transport_authorization = (
+            getattr(source, "_authorization_scope_active", False) is True
+        )
         transport_adapter = self._registered_transport_adapter(source)
         if transport_adapter is not None:
             return transport_adapter
@@ -148,7 +151,7 @@ class GatewayAuthorizationMixin:
         # SimpleNamespace and omit ``profile`` (see AGENTS.md pitfall #17).
         return self._authorization_adapter(
             getattr(source, "platform", None),
-            getattr(source, "profile", None),
+            None if transport_authorization else getattr(source, "profile", None),
         )
 
     def _registered_transport_adapter(self, source: SessionSource):
@@ -176,6 +179,8 @@ class GatewayAuthorizationMixin:
 
     def _adapter_profile_for_source(self, source: SessionSource) -> Optional[str]:
         """Resolve the transport-owning profile for adapter policy lookups."""
+        if getattr(source, "_authorization_scope_active", False) is True:
+            return None
         adapter = self._registered_transport_adapter(source)
         platform = getattr(source, "platform", None)
         if adapter is not None:
@@ -374,6 +379,8 @@ class GatewayAuthorizationMixin:
         profile isn't registered, fall back to ``self.pairing_store`` (the
         global default) so existing behavior is preserved.
         """
+        if getattr(source, "_authorization_scope_active", False) is True:
+            return getattr(self, "pairing_store", None)
         per_profile = getattr(self, "pairing_stores", None) or {}
         profile = getattr(source, "profile", None)
         if profile and profile in per_profile:
@@ -419,7 +426,9 @@ class GatewayAuthorizationMixin:
         except Exception:
             logger.debug("Multiplex auth scope setup skipped", exc_info=True)
         else:
-            if is_multiplex_active():
+            if is_multiplex_active() and not getattr(
+                source, "_authorization_scope_active", False
+            ):
                 resolver = getattr(self, "_resolve_profile_home_for_source", None)
                 if callable(resolver):
                     profile_home = None

@@ -26,6 +26,7 @@ Electron main process both use this without loading the full CLI.
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,16 +99,29 @@ def _needs_interpreter(bin_path: Path) -> bool:
         # Native binary (uv tool shim, PyInstaller, distro package) — its own
         # loader is self-sufficient.
         return False
-    shebang = head.decode("utf-8", errors="replace").strip().lower()
-    if "python" not in shebang:
+    shebang = head.decode("utf-8", errors="replace").strip()
+    try:
+        interpreter_argv = shlex.split(shebang[2:])
+    except ValueError:
+        return False
+    if not interpreter_argv:
+        return False
+    interpreter_name = Path(interpreter_argv[0]).name.lower()
+    if interpreter_name == "env":
+        # Desktop entries do not inherit the shell's PATH, so an env-based
+        # Python shebang can escape the Hermes environment even when the
+        # current process is running from a venv.
+        return any("python" in token.lower() for token in interpreter_argv[1:])
+    if "python" not in interpreter_name:
         # A shell wrapper (e.g. the installer's bash launcher) execs the venv
         # python itself — leave it alone.
         return False
-    # A python shebang pointing INSIDE the running interpreter's environment
-    # already resolves correctly; anything else (``/usr/bin/env python3``,
-    # a system path) would escape the venv when spawned by the DE.
-    exe_dir = str(Path(sys.executable).resolve().parent)
-    return exe_dir not in shebang
+    # An absolute Python shebang pointing at the interpreter running Hermes
+    # already resolves correctly; another interpreter would escape the venv.
+    try:
+        return Path(interpreter_argv[0]).resolve() != Path(sys.executable).resolve()
+    except OSError:
+        return True
 
 
 def _quote_exec_arg(arg: str) -> str:

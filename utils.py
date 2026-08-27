@@ -282,7 +282,7 @@ def atomic_write_text(
     *,
     encoding: str = "utf-8",
     tmp_prefix: str = ".tmp_",
-    preserve_mode: bool = True,
+    preserve_mode: bool = False,
     create_mode: "int | None" = None,
 ) -> None:
     """Write *content* to *path* via temp file + fsync + atomic rename.
@@ -302,9 +302,9 @@ def atomic_write_text(
             this a root-run rewrite of a user-owned file flips its owner and
             tightens its mode.  The mode is applied to the temp fd *before*
             the replace, so the file never transits through 0600.  Off by
-            default: all existing callers retain the historical mode/owner
-            preservation behavior; pass ``False`` only for a caller that
-            deliberately wants the temporary file's default permissions.
+            default: the historical temporary-file permissions remain the
+            default; pass ``True`` for callers that deliberately preserve the
+            target's mode and owner across the replacement.
         create_mode: Permission bits to apply when the target does not yet
             exist (otherwise the new file keeps mkstemp's 0600).  Never
             applied to an existing file.

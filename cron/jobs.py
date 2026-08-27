@@ -1170,7 +1170,9 @@ def _atomic_write_epoch(path: Path) -> None:
     file. Best-effort: failures are swallowed by callers.
     """
     ensure_dirs()
-    atomic_write_text(path, str(time.time()), tmp_prefix=".hb_")
+    atomic_write_text(
+        path, str(time.time()), tmp_prefix=".hb_", preserve_mode=True
+    )
 
 
 def _atomic_write_counter(path: Path, value: int) -> None:

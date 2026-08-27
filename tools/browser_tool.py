@@ -374,8 +374,8 @@ def get_browser_snapshot_threshold() -> int:
 
     result = DEFAULT_SNAPSHOT_THRESHOLD
     try:
-        from hermes_cli.config import read_raw_config
-        cfg = read_raw_config()
+        from hermes_cli.config import read_user_config_raw
+        cfg = read_user_config_raw()
         val = cfg_get(cfg, "browser", "snapshot_threshold")
         if val is not None:
             result = max(int(val), MIN_SNAPSHOT_THRESHOLD)

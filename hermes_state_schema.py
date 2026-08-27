@@ -398,6 +398,46 @@ class SessionSchemaMixin:
                 return False
             raise
 
+    def _drop_corrupt_fts_schema(
+        self, cursor: sqlite3.Cursor, *, include_trigram: bool
+    ) -> None:
+        """Remove corrupt FTS objects when ordinary ``DROP`` cannot parse them.
+
+        SQLite may reject ``DROP TABLE`` for a damaged FTS5 virtual table with
+        ``vtable constructor failed`` before executing the statement.  The
+        writable-schema escape hatch is the only supported recovery for that
+        failure class.  Limit the surgery to derived FTS objects, preserve the
+        optional CJK index, and bump SQLite's schema cookie so sibling
+        connections discard prepared statements referencing the old objects.
+        """
+        try:
+            self._conn.rollback()
+        except sqlite3.Error:
+            pass
+
+        cursor.execute("PRAGMA writable_schema=ON")
+        try:
+            if include_trigram:
+                name_predicate = (
+                    "(name = 'messages_fts' OR name LIKE 'messages_fts_%') "
+                    "AND name NOT LIKE 'messages_fts_cjk%'"
+                )
+            else:
+                name_predicate = (
+                    "(name = 'messages_fts' OR name LIKE 'messages_fts_%') "
+                    "AND name NOT LIKE 'messages_fts_cjk%' "
+                    "AND name NOT LIKE 'messages_fts_trigram%'"
+                )
+            cursor.execute(f"DELETE FROM sqlite_master WHERE {name_predicate}")
+            row = cursor.execute("PRAGMA schema_version").fetchone()
+            if row:
+                cursor.execute(
+                    f"PRAGMA schema_version={(int(row[0]) + 1) & 0x7FFFFFFF}"
+                )
+        finally:
+            cursor.execute("PRAGMA writable_schema=OFF")
+        self._conn.commit()
+
     def _recover_stale_fts(self, cursor: sqlite3.Cursor, *, legacy: bool) -> bool:
         """Atomically rebuild stale base/trigram indexes and resume syncing."""
         foreign_holders = self._foreign_state_db_holders()
@@ -492,12 +532,20 @@ class SessionSchemaMixin:
         self, cursor: sqlite3.Cursor, *, legacy: bool
     ) -> bool:
         """Body of :meth:`_recover_stale_fts`; caller holds rebuild authority."""
+        corrupt_fts = False
+        try:
+            self._fts_table_probe(cursor, "messages_fts")
+        except sqlite3.DatabaseError:
+            # A corrupt vtable can reject even a LIMIT 0 probe and cannot be
+            # removed through ordinary DROP TABLE DDL.
+            corrupt_fts = True
         try:
             trigram_status = self._fts_table_probe(cursor, "messages_fts_trigram")
         except sqlite3.DatabaseError:
             # A corrupt vtable may fail even a LIMIT 0 probe. It still needs
             # to be included in the drop-and-recreate recovery below.
             trigram_status = True
+            corrupt_fts = True
         include_trigram = trigram_status is True
 
         drop_sql = "".join(
@@ -558,7 +606,20 @@ class SessionSchemaMixin:
             + "COMMIT;"
         )
         try:
-            cursor.executescript(recovery_sql)
+            if corrupt_fts:
+                # Once a probe has proved the schema is corrupt, use direct
+                # sqlite_master surgery to remove the vtable definitions;
+                # normal DROP TABLE cannot get past the constructor failure.
+                self._drop_corrupt_fts_schema(
+                    cursor, include_trigram=include_trigram
+                )
+                cursor.executescript(
+                    rebuild_sql
+                    + "DELETE FROM state_meta WHERE key IN "
+                    + f"('{FTS_STALE_KEY}', '{FTS_REBUILD_DEFERRAL_KEY}');"
+                )
+            else:
+                cursor.executescript(recovery_sql)
         except sqlite3.DatabaseError as exc:
             try:
                 self._conn.rollback()

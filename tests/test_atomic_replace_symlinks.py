@@ -190,7 +190,7 @@ def test_atomic_write_text_preserves_owner_for_skill_md_rewrites(
         lambda path, uid, gid: chown_calls.append((Path(path), uid, gid)),
     )
 
-    atomic_write_text(skill_md, "new\n")
+    atomic_write_text(skill_md, "new\n", preserve_mode=True)
 
     assert chown_calls == [(skill_md, 123, 456)]
     assert skill_md.read_text(encoding="utf-8") == "new\n"

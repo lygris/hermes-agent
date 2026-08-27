@@ -8130,6 +8130,7 @@ _RESPAWN_GUARD_PR_HANDOFF_RE = re.compile(
     r"(^\s*review-required(?:\s+handoff)?\s*:)|"
     r"(\b(?:pr|pull request)\s+opened\s*:)|"
     r"(\bopened\s+(?:pr|pull request)\b)|"
+    r"(\bopened\s+https?://github\.com/[^/\s]+/[^/\s]+/pull/\d+\b)|"
     r"(\"(?:pr_url|pull_request_url)\"\s*:)",
     re.IGNORECASE,
 )

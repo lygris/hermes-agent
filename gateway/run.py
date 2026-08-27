@@ -16238,8 +16238,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         authorization_home = getattr(source, "_authorization_profile_home", None)
         if authorization_home is not None:
-            with _profile_runtime_scope(Path(authorization_home)):
-                return _check()
+            marker = "_authorization_scope_active"
+            previous = getattr(source, marker, None)
+            had_previous = hasattr(source, marker)
+            setattr(source, marker, True)
+            try:
+                with _profile_runtime_scope(Path(authorization_home)):
+                    return _check()
+            finally:
+                if had_previous:
+                    setattr(source, marker, previous)
+                else:
+                    try:
+                        delattr(source, marker)
+                    except AttributeError:
+                        pass
         return _check()
 
     def _primary_platform_event_handler(self):
